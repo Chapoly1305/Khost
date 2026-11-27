@@ -47,8 +47,6 @@ sudo swapon /swapfile
 
 Khost uses a `lazy` strategy to build the memory map by default: guest memory backends are mapped without `MAP_POPULATE` and are not eagerly zeroed (anonymous mappings are already zero-filled on first touch). Host pages are therefore only allocated when the guest actually touches them, which keeps the resident footprint of a single instance small and makes it practical to run multiple fuzzing instances in parallel on memory-constrained hosts such as a Raspberry Pi 4B. The trade-off is additional minor page faults at runtime due to postponed allocation, which has negligible impact on the CoreMark-PRO benchmark.
 
-If you prefer eager allocation (e.g., to eliminate first-touch latency jitter on a host with ample memory), add `MAP_POPULATE` back to `simple_attr` in `Board::init_memory_backends` (`src/engine/en_board.cpp`) and `BoardFull::init_memory_backends` (`src/engine/en_board_full.cpp`).
-
 ### KVM Permissions
 
 Access to `/dev/kvm` is restricted to users in the kvm group. If you encounter the error `Permission denied accessing /dev/kvm`, add your user to the kvm group using `sudo usermod -aG kvm $USER`. To take effect, you must **fully log out** and log back in after running this command. You can verify the change using `groups | grep kvm`. **Alternatively**, if the system is accessed by logging in as the root user, the above KVM permission configuration steps are not required.
