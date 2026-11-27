@@ -33,7 +33,7 @@ Khost is developed and evaluated on **Ubuntu 22.04**, running on either a **Rasp
 
 ### Memory and Swap Requirements
 
-Khost is memory-intensive, so **8 GB** of RAM is recommended. If your hardware has less memory, you must configure **swap space** to prevent the program from being terminated by the Linux **Out-Of-Memory (OOM) killer**. You can refer to the following commands to complete this.
+Khost itself has a small memory footprint at runtime, because guest memory is allocated on demand (see [Memory Allocation](#memory-allocation)). However, building the LibAFL backend and running the Fuzzware modeling module (angr) can be memory-intensive. On hosts with less than **8 GB** of RAM, configure **swap space** to prevent these steps from being terminated by the Linux **Out-Of-Memory (OOM) killer**. You can refer to the following commands to complete this.
 
 ```
 sudo swapoff /swapfile
@@ -43,7 +43,7 @@ sudo mkswap /swapfile
 sudo swapon /swapfile
 ```
 
-##### Mitigation Strategy
+#### Memory Allocation
 
 Khost uses a `lazy` strategy to build the memory map by default: guest memory backends are mapped without `MAP_POPULATE` and are not eagerly zeroed (anonymous mappings are already zero-filled on first touch). Host pages are therefore only allocated when the guest actually touches them, which keeps the resident footprint of a single instance small and makes it practical to run multiple fuzzing instances in parallel on memory-constrained hosts such as a Raspberry Pi 4B. The trade-off is additional minor page faults at runtime due to postponed allocation, which has negligible impact on the CoreMark-PRO benchmark.
 
@@ -233,7 +233,7 @@ Start Fuzzing (Usage): `./scripts/fuzz_start.py firmware_id/all`
 
 Fuzz one case: `./scripts/fuzz_start.py 01_PLC`. More firmware ids are available under `experiments/fuzz`.
 
-Fuzz all cases (to ensure that your hardware has enough cores and memory): `./scripts/fuzz_start.py all`
+Fuzz all cases (to ensure that your hardware has enough CPU cores): `./scripts/fuzz_start.py all`
 
 Coverage: `./scripts/fuzz_replay.py firmware_id`
 
@@ -377,7 +377,7 @@ Start Fuzzing (Usage): `./scripts/libafl_fuzz_start.py firmware_id/all`
 
 Fuzz one case:  `./scripts/libafl_fuzz_start.py 01_PLC`
 
-Fuzz all cases (to ensure that your hardware has enough cores and memory):  `./scripts/libafl_fuzz_start.py all`
+Fuzz all cases (to ensure that your hardware has enough CPU cores):  `./scripts/libafl_fuzz_start.py all`
 
 **Note:** In the LibAFL version, the backend may continue running even after the program is forcefully terminated. Therefore, before starting a new round on the Raspberry Pi, please ensure that any running khost-libafl-fuzz backend processes are terminated.
 
