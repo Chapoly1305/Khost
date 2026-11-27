@@ -1,5 +1,5 @@
 #! /usr/bin/env python3
-import os, multiprocessing, subprocess, re
+import os, multiprocessing, subprocess, re, shutil, sys
 
 RUN_COUNT = 3
 base_path = f"{os.path.dirname(__file__)}/../experiments/performance/coremark-pro-mcu"
@@ -18,24 +18,26 @@ testcases = [
 
 def compile_with_option(enable_apt: bool):
     build_path = os.path.join(proj_path, "build")
-    os.system("bash " + os.path.join(proj_path, "clean.sh"))
+    subprocess.run(["bash", os.path.join(proj_path, "clean.sh")], check=True)
     os.mkdir(build_path)
     os.chdir(build_path)
     max_cores = multiprocessing.cpu_count() - 1
     if enable_apt:
-        os.system("cmake -DCMAKE_BUILD_TYPE=Release ../src")
-        os.system(f"make -j{max_cores}")
-        os.system("cp ./runner/khost /tmp/khost-apt")
+        subprocess.run(["cmake", "-DCMAKE_BUILD_TYPE=Release", "../src"], check=True)
+        subprocess.run(["make", f"-j{max_cores}"], check=True)
+        shutil.copy("./runner/khost", "/tmp/khost-apt")
     else:
-        os.system("cmake -DUSE_APT=OFF -DCMAKE_BUILD_TYPE=Release ../src")
-        os.system(f"make -j{max_cores}")
-        os.system("cp ./runner/khost /tmp/khost-napt")
+        subprocess.run(["cmake", "-DUSE_APT=OFF", "-DCMAKE_BUILD_TYPE=Release", "../src"], check=True)
+        subprocess.run(["make", f"-j{max_cores}"], check=True)
+        shutil.copy("./runner/khost", "/tmp/khost-napt")
 
 def clean_with_option(enable_apt: bool):
     if enable_apt:
-        os.system("rm /tmp/khost-apt")
+        if os.path.exists("/tmp/khost-apt"):
+            os.remove("/tmp/khost-apt")
     else:
-        os.system("rm /tmp/khost-napt")
+        if os.path.exists("/tmp/khost-napt"):
+            os.remove("/tmp/khost-napt")
 
 
 def is_raspberry_pi():
@@ -58,6 +60,12 @@ def main():
     compile_with_option(enable_apt)
     runner = "/tmp/khost-apt" if enable_apt else "/tmp/khost-napt"
 
+    if not os.path.isfile(runner) or not os.access(runner, os.X_OK):
+        raise RuntimeError(
+            f"Runner is missing or not executable: {runner}\n"
+            "Build/copy likely failed. Check cmake/make output above."
+        )
+
     print("testing...")
     os.chdir(proj_path)
     results = {}
@@ -70,15 +78,33 @@ def main():
             config_path = base_path + "/" + testcase + "/config.yml"
             input_path = base_path + "/random.bin"
             if is_raspberry_pi():
-                cmd = f"{runner} -m full {config_path} {input_path}"
+                cmd = [runner, "-m", "full", config_path, input_path]
             else:
-                cmd = f"{runner} -p -m full {config_path} {input_path}"
-            # print(f"CMD: {cmd}")
-            res = subprocess.run(cmd, shell=True, check=True, text=True, capture_output=True)
+                cmd = [runner, "-p", "-m", "full", config_path, input_path]
+            res = subprocess.run(cmd, check=False, text=True, capture_output=True)
+            if res.returncode != 0:
+                print(f"Command failed (exit={res.returncode}): {' '.join(cmd)}", file=sys.stderr)
+                if res.stderr:
+                    print("stderr:", file=sys.stderr)
+                    print(res.stderr, file=sys.stderr)
+                if res.stdout:
+                    print("stdout:", file=sys.stderr)
+                    print(res.stdout, file=sys.stderr)
+                if res.returncode == 127:
+                    print(
+                        "Hint: exit 127 usually means the executable or a required runtime dependency is missing.",
+                        file=sys.stderr
+                    )
+                clean_with_option(enable_apt)
+                raise subprocess.CalledProcessError(res.returncode, cmd, output=res.stdout, stderr=res.stderr)
             print(res.stdout)
             match = re.search(r'passing time:\s*([\d.]+)', res.stdout)
             if match:
                 interval = float(match.group(1))
+            else:
+                print(f"Cannot find passing time in output for testcase: {testcase}", file=sys.stderr)
+                clean_with_option(enable_apt)
+                raise RuntimeError("Missing 'passing time' in runner output")
             results[testcase].append(interval)
     
     clean_with_option(enable_apt)

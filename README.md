@@ -45,10 +45,9 @@ sudo swapon /swapfile
 
 ##### Mitigation Strategy
 
-To mitigate memory pressure, you may adopt the `lazy` strategy to build the memory map. Although this approach may introduce some additional overhead due to postponed allocation, it represents an acceptable trade-off between performance and resource efficiency. This can be achieved through the following modifications:
+Khost uses a `lazy` strategy to build the memory map by default: guest memory backends are mapped without `MAP_POPULATE` and are not eagerly zeroed (anonymous mappings are already zero-filled on first touch). Host pages are therefore only allocated when the guest actually touches them, which keeps the resident footprint of a single instance small and makes it practical to run multiple fuzzing instances in parallel on memory-constrained hosts such as a Raspberry Pi 4B. The trade-off is additional minor page faults at runtime due to postponed allocation, which has negligible impact on the CoreMark-PRO benchmark.
 
-1. Remove `MAP_POPULATE` from `Board::init_memory_backends` function in `src/engine/en_board.cpp` file; 
-2. Remove `MAP_POPULATE` ,`memset(_on_chip_device_backend, 0, ON_CHIP_DEV_SIZE)` and `memset(_off_chip_device_backend, 0, VEN_SYS_DEV_END - S_DEV_START + 1)` from `BoardFull::init_memory_backends` function in  `src/engine/en_board_full.cpp` file; 
+If you prefer eager allocation (e.g., to eliminate first-touch latency jitter on a host with ample memory), add `MAP_POPULATE` back to `simple_attr` in `Board::init_memory_backends` (`src/engine/en_board.cpp`) and `BoardFull::init_memory_backends` (`src/engine/en_board_full.cpp`).
 
 ### KVM Permissions
 
