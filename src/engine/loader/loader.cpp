@@ -290,17 +290,22 @@ void Loader::find_and_patch_incompatible_insns(void *buffer, ssize_t size) {
     const uint32_t thumb_CPS_mask  = 0b1111111111101100;
     const uint32_t thumb_CPS_value = 0b1011011001100000;
         
+    // halfword -> "inside a configured basic block", built once (the original rescanned every
+    // basic block for every halfword: O(halfwords x blocks), minutes for ~24k blocks)
+    std::vector<uint8_t> in_block(thumb_insn_size, 0);
+    {
+        uint32_t base = CONFIG.firmware_info()->load_base;
+        for (auto block: *CONFIG.basic_blocks()) {
+            if (block.end <= base) continue;
+            uint64_t s = block.start > base ? (uint64_t)(block.start - base) >> 1 : 0;
+            uint64_t e = ((uint64_t)(block.end - base) + 1) >> 1;
+            if (e > (uint64_t)thumb_insn_size) e = thumb_insn_size;
+            for (uint64_t k = s; k < e; k++) in_block[k] = 1;
+        }
+    }
     for (uint32_t i = 0; i < thumb_insn_size; i++) {
         // check we are in basic block
-        bool found = false;
-        for (auto block: *CONFIG.basic_blocks()) {
-            uint32_t pc = CONFIG.firmware_info()->load_base + (i << 1);
-            if (pc >= block.start && pc < block.end) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
+        if (!in_block[i]) {
             continue;
         }
 
