@@ -405,7 +405,7 @@ int exec(int timeout) {
             continue;
         }
         if (ret == EXIT_MODEL) {
-            ret == EXIT_FIRMWARE_CRASH;
+            ret = EXIT_FIRMWARE_CRASH;
         }
         return ret;
     }
