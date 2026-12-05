@@ -237,7 +237,17 @@ int CPUFull::handle_thumb_bkpt_exit(uint32_t pc, uint32_t thumb_asm_code) {
         info("guest exit from firmware after %d/%d basic blocks", pc, (int)blocks, (int)max_blocks);
         dump_state();
 #endif
-        return EXIT_OK;
+        // echo4 patch: `bkpt #8` is shared by the coverage trampoline (basic-block budget
+        // MAX_BLOCK reached: the input did not terminate) and by guest_abort() (HAL_crash
+        // hooks, runtime model failures). Upstream returns EXIT_OK for both, which hides
+        // infinite loops such as SW-2026-19 and every HAL_crash from AFL.
+        {
+            FirmwareState *fs = _board->firmware_state();
+            if (fs->block_count >= fs->block_limit) {
+                return EXIT_TIMEOUT;
+            }
+            return EXIT_FIRMWARE_CRASH;
+        }
     }
     // DEBUG beacuse of time measuring
     case BKPT_MEASURE_TIME: {
