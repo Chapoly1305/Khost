@@ -124,3 +124,19 @@ uint32_t HAL_stm32_read_file(uint32_t file_ptr, uint32_t buf_ptr, uint32_t sizeo
 #endif
     return ret;
 }
+
+#include "rt_cpu.h"
+/// @brief hal hook that ends the run as a crash (stack-protector terminus, app error handler)
+__attribute__((target("thumb")))
+__attribute__((section(".rt_dmz_handler")))
+void HAL_crash() {
+#if PROTECT_RUNTIME
+    asm volatile (
+        "mov     r0, #0xf\n\t"
+        "mcr     p15, 0, r0, c3, c0, 0\n\t"
+        "isb\n\t"
+        : : : "r0", "memory"
+    );
+#endif
+    guest_abort();
+}
