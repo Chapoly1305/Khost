@@ -151,6 +151,8 @@ typedef struct IncompatibleInsn {
         };
         // for CPS
         struct { uint16_t im, i, f; };
+        // for STREX{,B,H}: ex_regs = rt | rn << 4 | rd << 8, ex_imm = byte offset, ex_size = 1/2/4
+        struct { uint16_t ex_regs, ex_imm, ex_size; };
     };
 } __attribute__((packed, aligned(4))) IncompatibleInsn;
 

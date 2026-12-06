@@ -868,6 +868,23 @@ static void cpu_handle_cps(IncompatibleInsn *insn) {
     }
 }
 
+/// @brief emulates STREX/STREXB/STREXH on a single-core target: store Rt, then Rd = 0 (success)
+/// @param insn incompatible instruction information (see loader.cpp, wiki EMU-3071)
+static void cpu_handle_strex(IncompatibleInsn *insn) {
+    uint32_t *R = (uint32_t *)&RUNTIME_firmware_context;
+    uint32_t rt = insn->ex_regs & 0xf, rn = (insn->ex_regs >> 4) & 0xf, rd = (insn->ex_regs >> 8) & 0xf;
+    if (rd == 13 || rd == 15 || rt == 13 || rt == 15 || rn == 15 || rd == rn || rd == rt) {
+        guest_abort();      // UNPREDICTABLE encodings
+    }
+    uint32_t addr = R[rn] + insn->ex_imm;
+    switch (insn->ex_size) {
+    case 1: *(volatile uint8_t *)addr = (uint8_t)R[rt]; break;
+    case 2: *(volatile uint16_t *)addr = (uint16_t)R[rt]; break;
+    default: *(volatile uint32_t *)addr = R[rt]; break;
+    }
+    R[rd] = 0;
+}
+
 /// @brief find incompatible insn information
 /// @param pc address of the instruction
 /// @return pointer to the instruction
@@ -897,6 +914,10 @@ void cpu_handle_incompatible_insn(uint32_t pc) {
     // cps instruction
     case ARMv7M_CPS: 
         cpu_handle_cps(insn);
+        return;
+    // strex{,b,h} instruction (single-core emulation)
+    case ARMv7M_STREX:
+        cpu_handle_strex(insn);
         return;
     default:
 #if KVM_OPEN_DEBUG

@@ -162,6 +162,7 @@
 #define ARMv7M_MRS              0
 #define ARMv7M_MSR              1
 #define ARMv7M_CPS              2
+#define ARMv7M_STREX            3   // emulated: store, then Rd = 0 (see loader.cpp)
 
 ////////////////////////////////////////////////////////////////////////////////
 // CPU Modes

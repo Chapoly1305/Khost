@@ -326,6 +326,22 @@ void Loader::find_and_patch_incompatible_insns(void *buffer, ssize_t size) {
             for (uint64_t k = s; k < e; k++) in_block[k] = 1;
         }
     }
+    // halfword -> "an instruction starts here", walked from each basic block's start
+    // (32-bit Thumb-2 instructions begin with 0b11101 / 0b11110 / 0b11111)
+    std::vector<uint8_t> insn_start(thumb_insn_size, 0);
+    {
+        uint32_t base = CONFIG.firmware_info()->load_base;
+        for (auto block: *CONFIG.basic_blocks()) {
+            if (block.start < base || block.end <= block.start) continue;
+            uint64_t k = (uint64_t)(block.start - base) >> 1;
+            uint64_t e = ((uint64_t)(block.end - base) + 1) >> 1;
+            if (e > (uint64_t)thumb_insn_size) e = thumb_insn_size;
+            while (k < e) {
+                insn_start[k] = 1;
+                k += ((thumb_insn_buffer[k] >> 11) >= 0b11101) ? 2 : 1;
+            }
+        }
+    }
     for (uint32_t i = 0; i < thumb_insn_size; i++) {
         // check we are in basic block
         if (!in_block[i]) {
@@ -402,6 +418,66 @@ void Loader::find_and_patch_incompatible_insns(void *buffer, ssize_t size) {
 #else
             thumb_insn_buffer[i] = BKPT_INCOMP_INSN;
 #endif
+        }
+
+        // Exclusive access (LDREX/STREX/CLREX). Every peripheral access in FULL mode is a
+        // domain fault emulated by the runtime; the exception entry/return clears the A-profile
+        // local monitor, so a STREX after an MMIO read inside an LDREX/STREX pair always fails
+        // and the firmware's retry loop never ends (wiki EMU-3071). The target is a single-core
+        // MCU, so: LDREX* -> plain load (in place), CLREX -> NOP.W, STREX* -> SVC #0xfe that
+        // performs the store and writes 0 (success) to Rd.
+        if (insn_start[i] && i + 1 < thumb_insn_size) {
+            uint16_t h1 = thumb_insn_buffer[i], h2 = thumb_insn_buffer[i + 1];
+            uint32_t rn = h1 & 0xf, rt = h2 >> 12;
+            bool patched = true;
+            if ((h1 & 0xfff0) == 0xe850 && (h2 & 0x0f00) == 0x0f00) {
+                // LDREX Rt,[Rn,#imm8*4] -> LDR.W Rt,[Rn,#imm12]
+                thumb_insn_buffer[i] = 0xf8d0 | rn;
+                thumb_insn_buffer[i + 1] = (rt << 12) | ((h2 & 0xff) << 2);
+            } else if ((h1 & 0xfff0) == 0xe8d0 && (h2 & 0x0fff) == 0x0f4f) {
+                // LDREXB Rt,[Rn] -> LDRB.W Rt,[Rn,#0]
+                thumb_insn_buffer[i] = 0xf890 | rn;
+                thumb_insn_buffer[i + 1] = rt << 12;
+            } else if ((h1 & 0xfff0) == 0xe8d0 && (h2 & 0x0fff) == 0x0f5f) {
+                // LDREXH Rt,[Rn] -> LDRH.W Rt,[Rn,#0]
+                thumb_insn_buffer[i] = 0xf8b0 | rn;
+                thumb_insn_buffer[i + 1] = rt << 12;
+            } else if (h1 == 0xf3bf && h2 == 0x8f2f) {
+                // CLREX -> NOP.W
+                thumb_insn_buffer[i] = 0xf3af;
+                thumb_insn_buffer[i + 1] = 0x8000;
+            } else if (((h1 & 0xfff0) == 0xe840)
+                       || ((h1 & 0xfff0) == 0xe8c0 && (h2 & 0x0fe0) == 0x0f40)) {
+                // STREX Rd,Rt,[Rn,#imm8*4] / STREXB / STREXH Rd,Rt,[Rn]
+                IncompatibleInsn *insn = new IncompatibleInsn();
+                insn->addr = CONFIG.firmware_info()->load_base + (i << 1);
+                insn->type = ARMv7M_STREX;
+                uint32_t rd;
+                if ((h1 & 0xfff0) == 0xe840) {
+                    rd = (h2 >> 8) & 0xf;
+                    insn->ex_imm = (h2 & 0xff) << 2;
+                    insn->ex_size = 4;
+                } else {
+                    rd = h2 & 0xf;
+                    insn->ex_imm = 0;
+                    insn->ex_size = (h2 & 0x10) ? 2 : 1;
+                }
+                insn->ex_regs = rt | (rn << 4) | (rd << 8);
+                CONFIG.add_incompatible_insn(insn->addr, insn);
+#ifndef RUN_PROFILE
+                thumb_insn_buffer[i] = 0xdffe;
+                thumb_insn_buffer[i + 1] = 0xbf00;
+#else
+                thumb_insn_buffer[i] = BKPT_INCOMP_INSN;
+                thumb_insn_buffer[i + 1] = 0xbf00;
+#endif
+            } else {
+                patched = false;
+            }
+            if (patched) {
+                i++;        // skip the second halfword of the 32-bit instruction
+                continue;
+            }
         }
 
         // find incompatible WFI instruction
