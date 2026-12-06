@@ -159,6 +159,9 @@ DMZ_CODE static void capture_block(int idx) {
 
 /// range scan of the first hard multi-byte access: every byte, regions in address order
 DMZ_CODE static void capture_range(uint32_t start, uint32_t len) {
+    if (len > S.ram_size) {
+        len = S.ram_size;               // callers pass non-wild ranges; keep the scan bounded
+    }
     S.first_range = 1;
     S.first_range_start = start;
     S.first_range_len = len;
@@ -263,22 +266,40 @@ DMZ_CODE static void report_ex(uint32_t write, uint32_t addr, uint32_t size, uin
     }
 }
 
+/// offset of the byte to report in [addr, addr + n) clipped to RAM: the first byte of a hard kind,
+/// else the first soft byte; 0xffffffff when the whole range is addressable. A soft byte no
+/// longer hides a hard byte later in the same access (wiki EMU-3508). n must be <= ram_size.
+DMZ_CODE static uint32_t first_bad(uint32_t addr, uint32_t n) {
+    uint64_t lo = addr < S.ram_base ? S.ram_base : addr;
+    uint64_t hi = (uint64_t)addr + n;
+    uint64_t ram_end = (uint64_t)S.ram_base + S.ram_size;
+    if (hi > ram_end) hi = ram_end;
+    volatile uint8_t *sh = RUNTIME_asan_shadow;
+    uint32_t soft = 0xffffffffu;
+    for (uint64_t b = lo; b < hi; b++) {
+        uint8_t k = sh[b - S.ram_base];
+        if (k == 0) {
+            continue;
+        }
+        if (k != ASAN_K_SOFT) {
+            return (uint32_t)(b - addr);
+        }
+        if (soft == 0xffffffffu) {
+            soft = (uint32_t)(b - addr);
+        }
+    }
+    return soft;
+}
+
 /// slow path of RUNTIME_asan_check (rt_asan_asm.S): every byte of the access
 DMZ_CODE void asan_slow(uint32_t addr, uint32_t site) {
     uint32_t size = site & 0xff;
     uint32_t write = (site >> 8) & 1;
     uint32_t pc = site >> 9;
-    volatile uint8_t *sh = RUNTIME_asan_shadow;
-    for (uint32_t i = 0; i < size; i++) {
-        uint32_t b = addr + i;
-        if (!in_ram(b)) {
-            continue;
-        }
-        uint8_t k = sh[b - S.ram_base];
-        if (k) {
-            report_ex(write, b, size, pc, k, 0, addr, -2);
-            return;
-        }
+    uint32_t bad = first_bad(addr, size);
+    if (bad != 0xffffffffu) {
+        report_ex(write, addr + bad, size, pc, RUNTIME_asan_shadow[addr + bad - S.ram_base], 0,
+                  addr, -2);
     }
 }
 
@@ -294,17 +315,17 @@ DMZ_CODE static void check_range(uint32_t write, uint32_t addr, uint32_t n, uint
     if (n == 0 || S.in_alloc) {
         return;
     }
-    volatile uint8_t *sh = RUNTIME_asan_shadow;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t b = addr + i;
-        if (!in_ram(b)) {
-            continue;
-        }
-        uint8_t k = sh[b - S.ram_base];
-        if (k) {
-            report_ex(write, b, n, pc, k, n, addr, -2);
-            return;
-        }
+    // a length larger than RAM, or a range that starts in RAM and runs past its end, cannot be
+    // a valid object: report it as wild-length instead of scanning up to 4 GiB byte by byte
+    // (which turned a length-underflow crash into a timeout)
+    if (n > S.ram_size || (in_ram(addr) && (uint64_t)addr + n > (uint64_t)S.ram_base + S.ram_size)) {
+        report_ex(write, addr, n, pc, ASAN_K_WILD, n, addr, -2);
+        return;
+    }
+    uint32_t bad = first_bad(addr, n);
+    if (bad != 0xffffffffu) {
+        report_ex(write, addr + bad, n, pc, RUNTIME_asan_shadow[addr + bad - S.ram_base], n, addr,
+                  -2);
     }
 }
 
@@ -621,8 +642,10 @@ DMZ_CODE uint32_t RUNTIME_asan_replace_free(uint32_t pool, uint32_t p, uint32_t 
 
 DMZ_CODE void RUNTIME_asan_memcpy(uint32_t dst, uint32_t src, uint32_t n, uint32_t lr) {
     uint32_t pc = (lr & ~1u) - 4;
-    check_range(0, src, n, pc);
+    // destination first: since EMU-3508 a source range that crosses from a soft into a hard
+    // redzone is a hard read; checking dst first keeps a hard write as the first report
     check_range(1, dst, n, pc);
+    check_range(0, src, n, pc);
 }
 
 DMZ_CODE void RUNTIME_asan_memset(uint32_t dst, uint32_t v, uint32_t n, uint32_t lr) {

@@ -328,8 +328,15 @@ static const char *asan_kind_name(uint32_t k) {
     case ASAN_K_CORRUPT: return "pool-corrupt";
     case ASAN_K_DOUBLE_FREE: return "freed";
     case ASAN_K_QUARANTINE: return "quarantine";
+    case ASAN_K_WILD: return "wild";
     default: return "?";
     }
+}
+
+// region of a wild-length report (EMU-3508): `huge` = length larger than RAM, `ram-end` = starts
+// in RAM and runs past its end
+static const char *asan_wild_region(uint32_t n) {
+    return n > CONFIG.asan()->ram_size ? "huge" : "ram-end";
 }
 
 // region names of the report detail lines (wiki EMU-3074; same names as the SAFIREFUZZ fork)
@@ -391,6 +398,10 @@ bool BoardFull::asan_report(FILE *fp) {
             if (as->first_has_block) {
                 asan_print_block(fp, as->first_addr, &as->first_block);
             }
+        } else if (as->first_kind == ASAN_K_WILD) {
+            fprintf(fp, "==ASAN== wild-length addr=0x%08x size=%u pc=0x%05x region=%s (mem* n=%u)\n",
+                    as->first_addr, as->first_size, CONFIG.reloc_pc(as->first_pc),
+                    asan_wild_region(as->first_size), as->first_extra);
         } else {
             // mem* interceptors report lr - 4, which is a trampoline address when the call was
             // relocated: map it back to the original call site
@@ -435,6 +446,9 @@ bool BoardFull::asan_report(FILE *fp) {
         } else if (e->kind == ASAN_K_WDT) {
             fprintf(fp, "==ASAN== site wdt-starve count=%u pc=0x%05x region=wdt\n", e->addr,
                     CONFIG.reloc_pc(e->pc));
+        } else if (e->kind == ASAN_K_WILD) {
+            fprintf(fp, "==ASAN== site wild-length addr=0x%08x size=%u pc=0x%05x region=%s\n",
+                    e->addr, e->size, CONFIG.reloc_pc(e->pc), asan_wild_region(e->size));
         } else if (e->kind == ASAN_K_QUARANTINE) {
             fprintf(fp, "==ASAN== site use-after-free addr=0x%08x size=%u pc=0x%05x region=quarantine\n",
                     e->addr, e->size, CONFIG.reloc_pc(e->pc));

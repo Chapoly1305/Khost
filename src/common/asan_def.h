@@ -28,6 +28,8 @@
 // nRF52 WDT reload: writing ASAN_WDT_RELOAD to WDT->RR[n] (0x40010600 + 4n, n = 0..7) feeds it
 #define ASAN_WDT_RR0            0x40010600
 #define ASAN_WDT_RELOAD         0x6E524635
+#define ASAN_K_WILD             0xf4    // report kind only: mem* length larger than RAM or running
+                                        // past the RAM end from inside RAM (EMU-3508)
 
 #define ASAN_MAX_REGIONS        16
 #define ASAN_MAX_POOLS          8
