@@ -24,6 +24,7 @@
 #include <sstream>
 #include <functional>
 #include <set>
+#include <cstddef>
 
 namespace khost {
 
@@ -373,6 +374,16 @@ static void asan_print_block(FILE *fp, uint32_t addr, const AsanBlock *b) {
     if (b->free_seq) {
         fprintf(fp, "==ASAN==   freed: free #%u lr=0x%05x\n", b->free_seq, CONFIG.reloc_pc(b->free_lr));
     }
+}
+
+/// @brief true when the sanitizer is on and the current run has a hard report
+bool BoardFull::asan_hard() {
+    if (!CONFIG.asan()->enabled) {
+        return false;
+    }
+    // called after every run: refresh only the word read, not the whole state
+    flush_memory(RT_FULL_asan_state + offsetof(AsanState, hard), sizeof(uint32_t));
+    return ((AsanState *)gpa_to_hva(RT_FULL_asan_state))->hard != 0;
 }
 
 bool BoardFull::asan_report(FILE *fp) {
@@ -782,6 +793,14 @@ int BoardFull::run() {
     // run the vcpu
     int ret = _cpu->loop();
     _first_run = false;
+
+    // a hard sanitizer report is a crash however the run ended: only HAL_asan_exit turned it
+    // into one, so a run that hit the block budget, the wall-clock alarm or guest_exit() after
+    // a hard report (e.g. a pool walk looping on a list the overflow corrupted) came back as a
+    // timeout or ok (wiki EMU-3506)
+    if ((ret == EXIT_OK || ret == EXIT_TIMEOUT) && asan_hard()) {
+        ret = EXIT_FIRMWARE_CRASH;
+    }
 
     // report coverage to share memory
     report_coverage();

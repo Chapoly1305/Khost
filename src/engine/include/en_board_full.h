@@ -32,6 +32,7 @@ public:
     // hang signature (wiki EMU-3077): re-run the input single-stepped with a shadow call stack
     // and print the ==HANG== line
     bool hang_signature(uint8_t *buffer, uint32_t size, FILE *fp);
+    bool asan_hard();
 
     // statefile and fuzzware model
     bool create_statefile(std::string file_path);
