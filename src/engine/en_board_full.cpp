@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <sstream>
 #include <functional>
+#include <set>
 
 namespace khost {
 
@@ -278,6 +279,7 @@ bool BoardFull::init_runtime_state() {
         as->replace = ac->replace;
         as->redzone = ac->redzone;
         as->quarantine_size = ac->quarantine;
+        as->wdt_limit = ac->wdt_limit;
         as->ram_base = ac->ram_base;
         as->ram_size = ac->ram_size;
         as->pool_size_off = ac->pool.size_off;
@@ -375,6 +377,9 @@ bool BoardFull::asan_report(FILE *fp) {
     if (as->hard) {
         if (as->first_kind == ASAN_K_CORRUPT) {
             fprintf(fp, "==ASAN== pool-corrupt link=0x%08x pool=0x%08x\n", as->first_addr, as->first_extra);
+        } else if (as->first_kind == ASAN_K_WDT) {
+            fprintf(fp, "==ASAN== wdt-starve count=%u pc=0x%05x region=wdt\n", as->first_addr,
+                    CONFIG.reloc_pc(as->first_pc));
         } else if (as->first_kind == ASAN_K_DOUBLE_FREE || as->first_kind == ASAN_K_INVALID_FREE) {
             // free checks (wiki EMU-3075): pc = caller LR; invalid-free keeps the shadow kind of
             // the pointer in the size field
@@ -427,6 +432,9 @@ bool BoardFull::asan_report(FILE *fp) {
             fprintf(fp, "==ASAN== site %s addr=0x%08x pc=0x%05x region=%s\n",
                     dbl ? "double-free" : "invalid-free", e->addr, CONFIG.reloc_pc(e->pc),
                     dbl ? "freed" : asan_region_name(e->size, 0).c_str());
+        } else if (e->kind == ASAN_K_WDT) {
+            fprintf(fp, "==ASAN== site wdt-starve count=%u pc=0x%05x region=wdt\n", e->addr,
+                    CONFIG.reloc_pc(e->pc));
         } else if (e->kind == ASAN_K_QUARANTINE) {
             fprintf(fp, "==ASAN== site use-after-free addr=0x%08x size=%u pc=0x%05x region=quarantine\n",
                     e->addr, e->size, CONFIG.reloc_pc(e->pc));
@@ -439,6 +447,55 @@ bool BoardFull::asan_report(FILE *fp) {
     fprintf(fp, "==ASAN== summary hard=%u soft=%u sites=%u pools=%u\n",
             as->hard, as->soft, as->n_sites, as->n_pools);
     return true;
+}
+
+bool BoardFull::asan_wdt_check(uint32_t pc) {
+    AsanConfig *ac = CONFIG.asan();
+    if (!ac->enabled || !ac->wdt_limit) {
+        return false;
+    }
+    flush_memory(RT_FULL_asan_state, sizeof(AsanState));
+    AsanState *as = (AsanState *)gpa_to_hva(RT_FULL_asan_state);
+    uint32_t count = firmware_state()->block_count - as->wdt_mark;
+    if (count <= as->wdt_limit) {
+        return false;       // the MAX_BLOCK budget itself: an ordinary timeout
+    }
+    // the bkpt sits in the coverage stub of a trampoline; attribute it to the first relocated
+    // firmware instruction after it (the block being entered)
+    auto *rm = CONFIG.reloc_map();
+    auto it = rm->upper_bound(pc);
+    uint32_t fw_pc = it != rm->end() ? it->second : CONFIG.reloc_pc(pc);
+    if (as->hard == 0) {
+        as->first_pc = fw_pc;
+        as->first_addr = count;
+        as->first_size = 0;
+        as->first_kind = ASAN_K_WDT;
+        as->first_write = 0;
+        as->first_extra = 0;
+        as->first_has_block = 0;
+        as->first_range = 0;
+    }
+    as->hard++;
+    if (as->n_sites < ASAN_MAX_SITES) {
+        AsanSite *e = &as->sites[as->n_sites];
+        e->pc = fw_pc;
+        e->addr = count;
+        e->size = 0;
+        e->kind = ASAN_K_WDT;
+        e->write = 0;
+    }
+    as->n_sites++;
+    as->wdt_fired = 1;
+    flush_memory(RT_FULL_asan_state, sizeof(AsanState));
+    return true;
+}
+
+bool BoardFull::asan_wdt_fired() {
+    if (!CONFIG.asan()->enabled) {
+        return false;
+    }
+    flush_memory(RT_FULL_asan_state, sizeof(AsanState));
+    return ((AsanState *)gpa_to_hva(RT_FULL_asan_state))->wdt_fired != 0;
 }
 
 /// @brief init virtual cpu of the firmware
@@ -1100,6 +1157,138 @@ bool BoardFull::update_fuzzware_model() {
 #endif
         return false;
     }
+    return true;
+}
+
+// =============================================================================
+// Hang signature (wiki EMU-3077). KVM runs the guest natively, so there is no per-instruction
+// hook in a normal run. After a timeout (or wdt-starve) the input is re-executed once with KVM
+// single-stepping (KVM_GUESTDBG_SINGLESTEP). Steps in the runtime and in trampoline code that is
+// not a relocated firmware instruction are skipped; a relocated instruction is mapped back to its
+// firmware address. The shadow call stack follows the reference t3_unicorn_replay.py hang_sig:
+// a BL / BLX <reg> sets a pending return address (instruction address + size); the next firmware
+// step is the callee entry and is pushed; a step at the top frame's return address pops it.
+// Firmware instructions are counted from the target entry on (as in the reference); b.w detours
+// into trampolines are not counted. Stacks are sampled every HANG_STEPS / 64 firmware steps; the chain is the callee-entry prefix
+// common to every sample taken in the second half of the firmware steps run (HANG_STEPS, or
+// fewer if the input ends earlier), sig = FNV-1a 32 over the entries as u32 LE.
+static const uint64_t HANG_STEPS = 2000000;          // firmware instruction steps
+static const uint64_t HANG_MAX_TOTAL = 40000000;     // all steps (runtime + trampolines)
+
+bool BoardFull::hang_signature(uint8_t *buffer, uint32_t size, FILE *fp) {
+    if (!reset(buffer, size)) {
+        return false;
+    }
+    struct Frame { uint32_t ret, entry; };
+    struct Sample { uint64_t n; uint32_t pc; std::vector<Frame> stack; };
+    std::vector<Frame> stack{{0xffffffffu, 0}};         // root frame (the harness)
+    std::vector<Sample> samples;
+    uint64_t n = 0, total = 0;
+    const uint64_t every = HANG_STEPS / 64;
+    bool pending = false;
+    uint32_t pending_ret = 0;
+    uint32_t add_start = CONFIG.firmware_info()->addition_start;
+    uint32_t add_end = add_start + CONFIG.firmware_info()->addition_size;
+    auto *rm = CONFIG.reloc_map();
+    auto on_step = [&](uint32_t raw) -> bool {
+        total++;
+        if (total >= HANG_MAX_TOTAL) {
+            return false;
+        }
+        raw &= ~1u;
+        if (raw >= RUNTIME_START) {
+            return true;
+        }
+        if (raw >= add_start && raw < add_end && rm->find(raw) == rm->end()) {
+            return true;
+        }
+        uint16_t h1 = read_u16(raw);
+        bool wide = (h1 >> 11) >= 0x1d;
+        uint16_t h2 = wide ? read_u16(raw + 2) : 0;
+        if (raw < add_start && wide && (h1 & 0xF800) == 0xF000 && (h2 & 0xD000) == 0x9000) {
+            // b.w detour of a relocated segment: not a firmware instruction (the relocated copy
+            // of the instruction at this address is the next counted step)
+            uint32_t sb = (h1 >> 10) & 1, j1 = (h2 >> 13) & 1, j2 = (h2 >> 11) & 1;
+            uint32_t imm = (sb << 24) | ((1 - (j1 ^ sb)) << 23) | ((1 - (j2 ^ sb)) << 22)
+                         | ((h1 & 0x3FFu) << 12) | ((h2 & 0x7FFu) << 1);
+            uint32_t dst = raw + 4 + (uint32_t)(((int32_t)(imm << 7)) >> 7);
+            if (dst >= add_start && dst < add_end) {
+                return true;
+            }
+        }
+        uint32_t pc = CONFIG.reloc_pc(raw);
+        if (pending) {
+            stack.push_back({pending_ret, pc});
+            pending = false;
+        }
+        while (stack.size() > 1 && pc == stack.back().ret) {
+            stack.pop_back();
+        }
+        if ((wide && (h1 & 0xF800) == 0xF000 && (h2 & 0xD000) == 0xD000)    // bl
+            || (!wide && (h1 & 0xFF80) == 0x4780)) {                          // blx <reg>
+            pending = true;
+            pending_ret = pc + (wide ? 4 : 2);
+        }
+        // count firmware instructions inside the target call only (the reference starts at the
+        // entry; the harness's RAM-zeroing loop would shift the sampling phase)
+        if (stack.size() < 2) {
+            return true;
+        }
+        n++;
+        if (n % every == 0) {
+            samples.push_back({n, pc, stack});
+        }
+        return n < HANG_STEPS;
+    };
+    current_board = this;
+    init_signal();
+    int ret = _cpu->loop_trace(on_step);
+    current_board = nullptr;
+    (void)ret;
+
+    // common callee-entry prefix over the late samples (root frame excluded)
+    std::vector<uint32_t> chain;
+    bool first = true;
+    std::vector<const Sample *> late;
+    for (auto &smp: samples) {
+        if (smp.n > n / 2) late.push_back(&smp);
+    }
+    for (auto *smp: late) {
+        std::vector<uint32_t> e;
+        for (size_t i = 1; i < smp->stack.size(); i++) e.push_back(smp->stack[i].entry & ~1u);
+        if (first) {
+            chain = e;
+            first = false;
+        } else {
+            size_t k = 0;
+            while (k < chain.size() && k < e.size() && chain[k] == e[k]) k++;
+            chain.resize(k);
+        }
+    }
+    uint32_t h = 0x811C9DC5u;
+    for (uint32_t e: chain) {
+        for (int b = 0; b < 4; b++) {
+            h = (h ^ ((e >> (8 * b)) & 0xff)) * 0x01000193u;
+        }
+    }
+    // pcs: sampled PCs inside the innermost common frame (the pc itself when the sample is at
+    // that depth, else the return address of the next deeper call), up to 8, sorted
+    std::set<uint32_t> pcs;
+    for (auto *smp: late) {
+        size_t depth = smp->stack.size() - 1;
+        if (depth == chain.size()) pcs.insert(smp->pc);
+        else if (depth > chain.size()) pcs.insert(smp->stack[chain.size() + 1].ret);
+    }
+    fprintf(fp, "==HANG== sig=%08x chain=", h);
+    for (size_t i = 0; i < chain.size(); i++) fprintf(fp, "%s0x%x", i ? ">" : "", chain[i]);
+    fprintf(fp, " pcs=");
+    size_t k = 0;
+    for (uint32_t p: pcs) {
+        if (k == 8) break;
+        fprintf(fp, "%s0x%x", k ? "," : "", p);
+        k++;
+    }
+    fprintf(fp, "\n");
     return true;
 }
 

@@ -62,6 +62,8 @@ struct AsanConfig {
     bool replace = false;
     uint32_t redzone = 16;
     uint32_t quarantine = 4096;
+    // NN_WDT_INSNS (wiki EMU-3077): watchdog oracle limit in basic blocks, 0 = off
+    uint32_t wdt_limit = 0;
     uint32_t ram_base = 0x20000000;
     uint32_t ram_size = 0x10000;
     bool has_pool = false;
@@ -210,6 +212,8 @@ public:
         }  
         return pc;
     }
+    // NN_HANG_SIG (default 1, wiki EMU-3077): hang signature after a timeout
+    bool hang_sig() { return _hang_sig; }
     // interrupt settings ======================================================
     uint32_t init_period() { return _init_period; }
     uint32_t fire_after() { return _fire_after; }
@@ -300,6 +304,7 @@ private:
 
     // init period with no interrupt
     uint32_t _init_period;
+    bool _hang_sig = true;
     uint32_t _fire_after;
 
     // fuzzware model

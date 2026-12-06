@@ -244,6 +244,11 @@ int CPUFull::handle_thumb_bkpt_exit(uint32_t pc, uint32_t thumb_asm_code) {
         {
             FirmwareState *fs = _board->firmware_state();
             if (fs->block_count >= fs->block_limit) {
+                // NN_WDT_INSNS (wiki EMU-3077) lowers block_limit to the watchdog deadline: a
+                // starved watchdog is a hard sanitizer report, ended like a crash
+                if (_board_full->asan_wdt_check(get_kvm_reg(ARMv8A_PC))) {
+                    return EXIT_FIRMWARE_CRASH;
+                }
                 return EXIT_TIMEOUT;
             }
             return EXIT_FIRMWARE_CRASH;

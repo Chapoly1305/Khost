@@ -23,6 +23,11 @@
 #define ASAN_K_QUARANTINE       0xfe    // replace mode: freed block in the quarantine (EMU-3076)
 #define ASAN_K_DOUBLE_FREE      0xf0    // report kind only: free of a freed block (EMU-3075)
 #define ASAN_K_INVALID_FREE     0xf1    // report kind only: free of a non-block pointer (EMU-3075)
+#define ASAN_K_WDT              0xf2    // report kind only: watchdog starvation (EMU-3077)
+
+// nRF52 WDT reload: writing ASAN_WDT_RELOAD to WDT->RR[n] (0x40010600 + 4n, n = 0..7) feeds it
+#define ASAN_WDT_RR0            0x40010600
+#define ASAN_WDT_RELOAD         0x6E524635
 
 #define ASAN_MAX_REGIONS        16
 #define ASAN_MAX_POOLS          8
@@ -157,6 +162,10 @@ typedef struct AsanState {
     uint32_t q_head;            // FIFO of blocks[] indices, ring over ASAN_MAX_BLOCKS
     uint32_t q_count;
     uint32_t q[ASAN_MAX_BLOCKS];
+    // ---- watchdog oracle (NN_WDT_INSNS, wiki EMU-3077), unit = basic blocks (block_count)
+    uint32_t wdt_limit;         // host config, 0 = off
+    uint32_t wdt_mark;          // block_count at the last WDT->RR[n] reload write (0 = run start)
+    uint32_t wdt_fired;         // set by the host when the limit was exceeded
 } __attribute__((packed, aligned(4))) AsanState;
 
 #endif  // ASAN_DEF_H

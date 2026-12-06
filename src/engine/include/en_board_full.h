@@ -25,6 +25,13 @@ public:
     virtual void reset_firmware_state() override;
     // redzone sanitizer result of the last run (asan_def.h); false if asan is off
     bool asan_report(FILE *fp);
+    // watchdog oracle (wiki EMU-3077): called at the block-budget bkpt; true (and a hard
+    // wdt-starve report recorded) if NN_WDT_INSNS blocks passed since the last WDT reload
+    bool asan_wdt_check(uint32_t pc);
+    bool asan_wdt_fired();
+    // hang signature (wiki EMU-3077): re-run the input single-stepped with a shadow call stack
+    // and print the ==HANG== line
+    bool hang_signature(uint8_t *buffer, uint32_t size, FILE *fp);
 
     // statefile and fuzzware model
     bool create_statefile(std::string file_path);

@@ -411,6 +411,18 @@ int exec(int timeout) {
     }
 }
 
+// NN_HANG_SIG (default 1, wiki EMU-3077): after a timeout or a wdt-starve report, re-run the
+// input single-stepped and print the ==HANG== line (full mode only)
+void hang_report(int ret, uint8_t *buffer, uint32_t size) {
+    khost::BoardFull *bf = dynamic_cast<khost::BoardFull *>(board);
+    if (!bf || !khost::Config::instance().hang_sig()) {
+        return;
+    }
+    if (ret == EXIT_TIMEOUT || bf->asan_wdt_fired()) {
+        bf->hang_signature(buffer, size, stdout);
+    }
+}
+
 void single_run() {
     std::ifstream file(option.input_path, std::ios::binary | std::ios::ate);
     if (!file) {
@@ -445,6 +457,7 @@ void single_run() {
     int ret = exec(option.timeout);
     if (option.mode == "full") {
         dynamic_cast<khost::BoardFull *>(board)->asan_report(stdout);
+        hang_report(ret, buffer, size);
     }
     switch (ret)
     {
@@ -555,6 +568,7 @@ void multi_run() {
                    (unsigned long long)hash);
             if (option.mode == "full") {
                 dynamic_cast<khost::BoardFull *>(board)->asan_report(stdout);
+                hang_report(ret, buffer, size);
             }
             fflush(stdout);
         }

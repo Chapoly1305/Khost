@@ -480,6 +480,46 @@ int CPU::loop() {
     return ret;
 }
 
+/// @brief single-step diagnosis loop (wiki EMU-3077), see en_cpu.h
+int CPU::loop_trace(const std::function<bool(uint32_t)> &on_step) {
+    if (!set_single_stepping(true)) {
+        return EXIT_INTERNAL_CRASH;
+    }
+    int ret = EXIT_OK;
+    bool stopped = false;
+    set_running(true);
+    while (running()) {
+        ret = enter_exit();
+        if (ret == UNHANDLED) {
+            switch (_kvm_run->exit_reason) {
+            case KVM_EXIT_DEBUG:
+                if (ESR_ELx_EC(_kvm_run->debug.arch.hsr) == 0b110010) {
+                    // software step from a lower exception level: one instruction retired
+                    ret = on_step(get_kvm_reg(ARMv8A_PC)) ? HANDLED : EXIT_TIMEOUT;
+                    stopped = ret == EXIT_TIMEOUT;
+                } else {
+                    ret = handle_bkpt_exit();
+                }
+                break;
+            case KVM_EXIT_MMIO:
+                ret = handle_mmio_exit();
+                break;
+            default:
+                ret = EXIT_INTERNAL_CRASH;
+            }
+        }
+        if (ret != HANDLED) {
+            break;
+        }
+    }
+    if (!running() && !stopped) {
+        ret = EXIT_TIMEOUT;
+    }
+    set_running(false);
+    set_single_stepping(false);
+    return ret;
+}
+
 /// @brief enter and running the kvm guest and exit when there's exception to handle
 /// @return 
 ///  -2(UNHANDLE): exception is not handled

@@ -10,6 +10,9 @@
 
 #define DEBUG_CHECK_DFAR    1
 
+// watchdog oracle of the redzone sanitizer (rt_asan.c, wiki EMU-3077)
+void RUNTIME_asan_wdt_feed(uint32_t addr, uint32_t value);
+
 // align with ARM document
 #define SRType_LSL          0
 #define TRUE                1
@@ -158,6 +161,8 @@ static void write_memory(uint32_t addr, uint32_t len, uint32_t value) {
             }
         #endif
 #endif
+        // watchdog oracle (wiki EMU-3077): WDT->RR[n] reload writes
+        RUNTIME_asan_wdt_feed(addr, value);
         fuzzware_handle_mmio_write(addr, pc, &value, len);
         return;
     }

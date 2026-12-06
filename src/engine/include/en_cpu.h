@@ -9,6 +9,7 @@
 #include <mutex>
 #include <stack>
 #include <vector>
+#include <functional>
 
 namespace khost {
 
@@ -71,6 +72,10 @@ public:
     // kvm internal ============================================================
     int run();
     int loop();
+    // single-step diagnosis run (wiki EMU-3077): like loop() with KVM_GUESTDBG_SINGLESTEP;
+    // on_step(pc) is called after every guest instruction step (any pc: firmware, trampoline or
+    // runtime); returning false stops the run with EXIT_TIMEOUT
+    int loop_trace(const std::function<bool(uint32_t)> &on_step);
     virtual bool reset();
     bool set_alarm(uint64_t usec);
     bool running();

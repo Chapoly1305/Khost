@@ -142,6 +142,8 @@ bool Config::load_from_file(int mode, std::string config_yml_path, std::string w
         const char *v = getenv((std::string("NN_") + name).c_str());
         return v ? v : getenv((std::string("KHOST_") + name).c_str());
     };
+    // NN_HANG_SIG = 0 disables the hang signature (wiki EMU-3077)
+    _hang_sig = !(env_get("HANG_SIG") && std::string(env_get("HANG_SIG")) == "0");
     _asan = AsanConfig();
     YAML::Node asan_node = config["asan"];
     if (asan_node.IsDefined() && !asan_node.IsNull()) {
@@ -170,6 +172,8 @@ bool Config::load_from_file(int mode, std::string config_yml_path, std::string w
             _asan.redzone = (_asan.redzone + 7) & ~7u;
         }
         if (const char *v = env_get("ASAN_QUARANTINE")) _asan.quarantine = (uint32_t)std::stoul(v, nullptr, 0);
+        // NN_WDT_INSNS: watchdog oracle; Khost counts basic blocks (the coverage stub's counter)
+        if (const char *v = env_get("WDT_INSNS")) _asan.wdt_limit = (uint32_t)std::stoul(v, nullptr, 0);
         if (asan_node["ram"].IsDefined()) {
             auto ram = asan_node["ram"].as<std::vector<uint32_t>>();
             _asan.ram_base = ram.at(0);

@@ -16,6 +16,7 @@ AsanState RUNTIME_asan_state __attribute__((section(".rt_dmz_data")));
 uint8_t RUNTIME_asan_shadow[ASAN_SHADOW_MAX + ASAN_SHADOW_SLACK] __attribute__((section(".rt_dmz_data"), aligned(4)));
 
 void HAL_crash();
+void RUNTIME_asan_wdt_feed(uint32_t addr, uint32_t value);
 
 #define S (RUNTIME_asan_state)
 
@@ -629,6 +630,25 @@ DMZ_CODE void RUNTIME_asan_memset(uint32_t dst, uint32_t v, uint32_t n, uint32_t
     check_range(1, dst, n, (lr & ~1u) - 4);
 }
 
+/// watchdog deadline from the last reload (wiki EMU-3077). Called with (0, 0) at reset and from
+/// the MMIO write emulation (rt_emu.c) for every peripheral store
+DMZ_CODE void RUNTIME_asan_wdt_feed(uint32_t addr, uint32_t value) {
+    if (!S.enabled || !S.wdt_limit) {
+        return;
+    }
+    if (addr) {
+        if (addr - ASAN_WDT_RR0 >= 0x20 || value != ASAN_WDT_RELOAD) {
+            return;
+        }
+        S.wdt_mark = RUNTIME_firmware_state.block_count;
+    }
+    uint32_t lim = S.wdt_mark + S.wdt_limit + 1;
+    if (lim < S.wdt_mark || lim > MAX_BLOCK) {
+        lim = MAX_BLOCK;
+    }
+    RUNTIME_firmware_state.block_limit = lim;
+}
+
 // ---- HAL hooks for harness trampolines -------------------------------------------------------
 
 /// per-execution reset: call after the harness zeroed RAM and before the target runs
@@ -657,6 +677,13 @@ DMZ_CODE void HAL_asan_reset() {
     S.n_alloc = S.n_free = S.n_blocks = S.n_live = S.live_overflow = 0;
     S.first_has_block = S.first_range = S.first_n_segs = S.first_region_seq = 0;
     S.n_arenas = S.n_chunks = S.quarantine_used = S.q_head = S.q_count = 0;
+    // watchdog oracle: count from run start; the coverage stub's block budget becomes the
+    // watchdog deadline (bkpt #8 when reached; the host tells it apart from MAX_BLOCK)
+    S.wdt_mark = 0;
+    S.wdt_fired = 0;
+    if (S.wdt_limit) {
+        RUNTIME_asan_wdt_feed(0, 0);
+    }
     for (int i = 0; i < 64; i++) {
         S.seen[i] = 0;
     }
