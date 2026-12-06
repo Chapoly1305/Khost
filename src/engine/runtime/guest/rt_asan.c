@@ -99,7 +99,7 @@ DMZ_CODE static int track_alloc(uint32_t p, uint32_t end, uint32_t req, uint32_t
     b->lr = lr & ~1u;
     b->free_seq = 0;
     b->free_lr = 0;
-    b->pad = 0;
+    b->bsize = 0;
     uint32_t i = live_lower(p);
     for (uint32_t j = S.n_live; j > i; j--) S.live[j] = S.live[j - 1];
     S.live[i] = (uint32_t)idx;
@@ -174,6 +174,10 @@ DMZ_CODE static void capture_range(uint32_t start, uint32_t len) {
             k = sh[b - S.ram_base];
             if (k) {
                 S.first_range_poisoned++;
+                if (k == ASAN_K_QUARANTINE) {
+                    int f = freed_containing(b, 0);
+                    if (f >= 0) seq = S.blocks[f].seq;
+                }
             } else {
                 if (cached < 0 || b < S.blocks[cached].start || b >= S.blocks[cached].end) {
                     cached = live_containing(b);
@@ -445,6 +449,175 @@ DMZ_CODE void RUNTIME_asan_free_exit() {
     resync(S.pending_pool);
 }
 
+// ---- replace mode (NN_ASAN_ALLOC=replace, wiki EMU-3076) ---------------------------------------
+// The alloc/free entry hooks return straight to the caller (asan_block.cpp emits the return);
+// the firmware allocator never runs. Requests are served from the pool's own region
+// [pool + ctrl_size, pool + size) by a first-fit backend with coalescing. The frontend is a hand
+// translation into C of LibAFL crates/libafl_asan/src/allocator/frontend/default.rs (MIT):
+// metadata out of band, red_zone_size bytes on both sides (allocated = 2 * rz + align_up(len),
+// 8-byte alignment), freed blocks poisoned and kept in a FIFO quarantine of quarantine_size
+// bytes, purged oldest first (purge_quarantine).
+
+DMZ_CODE static uint32_t align8(uint32_t v) {
+    return (v + 7) & ~7u;
+}
+
+DMZ_CODE static int chunk_insert(uint32_t at, uint32_t start, uint32_t len, uint32_t free, uint32_t arena) {
+    if (S.n_chunks >= ASAN_MAX_CHUNKS) {
+        return 0;
+    }
+    for (uint32_t j = S.n_chunks; j > at; j--) {
+        volatile uint32_t *d = (volatile uint32_t *)&S.chunks[j];
+        volatile uint32_t *src = (volatile uint32_t *)&S.chunks[j - 1];
+        for (uint32_t w = 0; w < sizeof(AsanChunk) / 4; w++) d[w] = src[w];
+    }
+    S.chunks[at].start = start;
+    S.chunks[at].len = len;
+    S.chunks[at].free = free;
+    S.chunks[at].arena = arena;
+    S.n_chunks++;
+    return 1;
+}
+
+DMZ_CODE static void chunk_delete(uint32_t at) {
+    for (uint32_t j = at; j + 1 < S.n_chunks; j++) {
+        volatile uint32_t *d = (volatile uint32_t *)&S.chunks[j];
+        volatile uint32_t *src = (volatile uint32_t *)&S.chunks[j + 1];
+        for (uint32_t w = 0; w < sizeof(AsanChunk) / 4; w++) d[w] = src[w];
+    }
+    S.n_chunks--;
+}
+
+/// arena of a pool, created on first use from the pool control block (base = pool, size at
+/// pool + size_off); -1 if the pool is not valid
+DMZ_CODE static int arena_get(uint32_t pool) {
+    for (uint32_t i = 0; i < S.n_arenas; i++) {
+        if (S.arenas[i].pool == pool) return (int)i;
+    }
+    if (S.n_arenas >= ASAN_MAX_POOLS || !in_ram(pool)) {
+        return -1;
+    }
+    uint32_t size = rd32(pool + S.pool_size_off);
+    if (size < S.pool_ctrl_size + 8 || !in_ram(pool + size - 1)) {
+        return -1;
+    }
+    uint32_t start = align8(pool + S.pool_ctrl_size), end = (pool + size) & ~7u;
+    if (end <= start) {
+        return -1;
+    }
+    uint32_t a = S.n_arenas;
+    uint32_t at = 0;
+    while (at < S.n_chunks && S.chunks[at].start < start) at++;
+    if (!chunk_insert(at, start, end - start, 1, a)) {
+        return -1;
+    }
+    S.arenas[a].pool = pool;
+    S.arenas[a].start = start;
+    S.arenas[a].end = end;
+    S.n_arenas++;
+    shadow_set(pool, size, ASAN_K_FREE);
+    shadow_set(pool, S.pool_ctrl_size, ASAN_K_HEADER);
+    return (int)a;
+}
+
+/// backend: first fit in the arena, split; 0 if no chunk is large enough
+DMZ_CODE static uint32_t backend_alloc(uint32_t arena, uint32_t len) {
+    for (uint32_t i = 0; i < S.n_chunks; i++) {
+        AsanChunk *c = &S.chunks[i];
+        if (c->arena != arena || !c->free || c->len < len) continue;
+        if (c->len > len && chunk_insert(i + 1, c->start + len, c->len - len, 1, arena)) {
+            c = &S.chunks[i];
+            c->len = len;
+        }
+        c->free = 0;
+        return c->start;
+    }
+    return 0;
+}
+
+/// backend: free the chunk at start, coalesce with free neighbours of the same arena
+DMZ_CODE static void backend_free(uint32_t start) {
+    uint32_t i = 0;
+    while (i < S.n_chunks && S.chunks[i].start != start) i++;
+    if (i == S.n_chunks) return;
+    S.chunks[i].free = 1;
+    if (i + 1 < S.n_chunks && S.chunks[i + 1].free && S.chunks[i + 1].arena == S.chunks[i].arena
+        && S.chunks[i].start + S.chunks[i].len == S.chunks[i + 1].start) {
+        S.chunks[i].len += S.chunks[i + 1].len;
+        chunk_delete(i + 1);
+    }
+    if (i > 0 && S.chunks[i - 1].free && S.chunks[i - 1].arena == S.chunks[i].arena
+        && S.chunks[i - 1].start + S.chunks[i - 1].len == S.chunks[i].start) {
+        S.chunks[i - 1].len += S.chunks[i].len;
+        chunk_delete(i);
+    }
+}
+
+DMZ_CODE static void purge_quarantine() {
+    while (S.quarantine_used > S.quarantine_size && S.q_count) {
+        AsanBlock *b = &S.blocks[S.q[S.q_head]];
+        S.q_head = (S.q_head + 1) % ASAN_MAX_BLOCKS;
+        S.q_count--;
+        uint32_t orig = b->start - S.redzone;
+        backend_free(orig);
+        shadow_set(orig, b->bsize, ASAN_K_FREE);
+        S.quarantine_used -= b->bsize;
+    }
+}
+
+/// alloc(pool, n) in replace mode; r0 of the return. The size arithmetic of the firmware's pool
+/// allocator is kept (n = 0 -> NULL; n rounded up to 4 with 32-bit wrap-around, so a request
+/// such as 0xfffffffe gets a 0-byte block, as on the device): block length = min(n, usable)
+DMZ_CODE uint32_t RUNTIME_asan_replace_alloc(uint32_t pool, uint32_t n, uint32_t r2, uint32_t lr) {
+    (void)r2;
+    if (n == 0) {
+        return 0;
+    }
+    uint32_t r4 = (n & 3) ? ((n + 3) & ~3u) : n;
+    uint32_t tot = r4 + 8;
+    if (tot < 8) tot = 8;
+    uint32_t len = n < tot - 8 ? n : tot - 8;
+    int a = arena_get(pool);
+    if (a < 0 || len > S.ram_size) {
+        return 0;
+    }
+    uint32_t rz = S.redzone;
+    uint32_t alen = align8(len);
+    uint32_t bsize = 2 * rz + alen;
+    if (bsize == 0) bsize = 8;
+    uint32_t orig = backend_alloc((uint32_t)a, bsize);
+    if (!orig) {
+        return 0;
+    }
+    uint32_t data = orig + rz;
+    int idx = track_alloc(data, data + len, n, lr);
+    if (idx >= 0) {
+        S.blocks[idx].bsize = bsize;
+    }
+    shadow_set(orig, rz, ASAN_K_REDZONE);
+    shadow_set(data, len, 0);
+    shadow_set(data + len, bsize - rz - len, ASAN_K_REDZONE);
+    return data;
+}
+
+/// free(pool, p) in replace mode: free checks as in pool mode; a live block goes to the
+/// quarantine (poisoned with the quarantine kind), then the quarantine is purged
+DMZ_CODE uint32_t RUNTIME_asan_replace_free(uint32_t pool, uint32_t p, uint32_t r2, uint32_t lr) {
+    (void)pool;
+    (void)r2;
+    int idx = p ? live_find(p) : -1;
+    if (!free_check(p, lr) || idx < 0) {
+        return 0;
+    }
+    AsanBlock *b = &S.blocks[idx];
+    shadow_set(b->start - S.redzone, b->bsize, ASAN_K_QUARANTINE);
+    S.q[(S.q_head + S.q_count) % ASAN_MAX_BLOCKS] = (uint32_t)idx;
+    S.q_count++;
+    S.quarantine_used += b->bsize;
+    purge_quarantine();
+    return 0;
+}
+
 DMZ_CODE void RUNTIME_asan_memcpy(uint32_t dst, uint32_t src, uint32_t n, uint32_t lr) {
     uint32_t pc = (lr & ~1u) - 4;
     check_range(0, src, n, pc);
@@ -483,6 +656,7 @@ DMZ_CODE void HAL_asan_reset() {
     S.n_pools = 0;
     S.n_alloc = S.n_free = S.n_blocks = S.n_live = S.live_overflow = 0;
     S.first_has_block = S.first_range = S.first_n_segs = S.first_region_seq = 0;
+    S.n_arenas = S.n_chunks = S.quarantine_used = S.q_head = S.q_count = 0;
     for (int i = 0; i < 64; i++) {
         S.seen[i] = 0;
     }

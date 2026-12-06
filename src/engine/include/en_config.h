@@ -57,6 +57,11 @@ struct AsanConfig {
     bool halt = false;
     bool soft_crash = false;
     bool nocov = false;
+    // NN_ASAN_ALLOC=replace (wiki EMU-3076): the alloc/free hooks serve requests from a
+    // sanitizer-owned arena (the pool's own region) with redzones and a FIFO quarantine
+    bool replace = false;
+    uint32_t redzone = 16;
+    uint32_t quarantine = 4096;
     uint32_t ram_base = 0x20000000;
     uint32_t ram_size = 0x10000;
     bool has_pool = false;

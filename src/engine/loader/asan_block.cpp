@@ -18,6 +18,7 @@ std::set<uint32_t> AsanBlockAddition::_claimed;
 std::map<uint32_t, std::vector<uint32_t>> *AsanBlockAddition::_hook_map = nullptr;
 std::set<uint32_t> AsanBlockAddition::_hooks_placed;
 std::set<uint32_t> AsanBlockAddition::_break_addrs;
+std::set<uint32_t> AsanBlockAddition::_replace_fns;
 
 // ---- Thumb-2 encoders -----------------------------------------------------------------------
 
@@ -88,7 +89,14 @@ void AsanBlockAddition::init_static() {
     }
     _hook_map = new std::map<uint32_t, std::vector<uint32_t>>();
     AsanConfig *a = CONFIG.asan();
-    if (a->has_pool) {
+    if (a->has_pool && a->replace) {
+        // NN_ASAN_ALLOC=replace (wiki EMU-3076): the entry hooks serve the request and return to
+        // the caller; the exit hooks are never reached and not placed
+        (*_hook_map)[a->pool.alloc_entry].push_back(RT_FULL_asan_replace_alloc | 1);
+        (*_hook_map)[a->pool.free_entry].push_back(RT_FULL_asan_replace_free | 1);
+        _replace_fns.insert(RT_FULL_asan_replace_alloc | 1);
+        _replace_fns.insert(RT_FULL_asan_replace_free | 1);
+    } else if (a->has_pool) {
         (*_hook_map)[a->pool.alloc_entry].push_back(RT_FULL_asan_alloc_entry | 1);
         (*_hook_map)[a->pool.alloc_exit].push_back(RT_FULL_asan_alloc_exit | 1);
         (*_hook_map)[a->pool.free_entry].push_back(RT_FULL_asan_free_entry | 1);
@@ -437,6 +445,22 @@ std::vector<uint8_t> AsanBlockAddition::emit(bool final_pass) {
         for (size_t i = s.first; i <= s.last; i++) {
             Ins &ins = _insns[i];
             for (uint32_t fn: ins.hooks) {
+                if (_replace_fns.count(fn)) {
+                    // replacing hook at a function entry: r0 = fn(r0, r1, r2, firmware lr), then
+                    // return to the caller (callee-saved registers and sp untouched)
+                    put32(o, 0xE92D, 0x500F);    // push.w {r0-r3, ip, lr}
+                    put32(o, 0xF3EF, 0x8C00);    // mrs ip, apsr
+                    put32(o, 0xE92D, 0x5000);    // push.w {ip, lr}
+                    put32(o, 0xF8DD, 0x301C);    // ldr.w r3, [sp, #28]  = firmware lr
+                    put_mov32(o, 12, fn);
+                    put16(o, 0x47E0);            // blx ip
+                    put32(o, 0xE8BD, 0x5000);    // pop.w {ip, lr}
+                    put32(o, 0xF38C, 0x8C00);    // msr APSR_nzcvqg, ip
+                    put16(o, 0xB001);            // add sp, #4  (drop saved r0: r0 = result)
+                    put32(o, 0xE8BD, 0x500E);    // pop.w {r1-r3, ip, lr}
+                    put16(o, 0x4770);            // bx lr
+                    continue;
+                }
                 put32(o, 0xE92D, 0x500F);        // push.w {r0-r3, ip, lr}
                 put32(o, 0xF3EF, 0x8C00);        // mrs ip, apsr
                 put32(o, 0xE92D, 0x5000);        // push.w {ip, lr}  (keeps sp 8-aligned)

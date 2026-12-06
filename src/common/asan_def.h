@@ -20,6 +20,7 @@
 #define ASAN_K_FREE             0xfb    // free pool memory
 #define ASAN_K_TAIL             0xfc    // allocated block past the requested size
 #define ASAN_K_CORRUPT          0xfd    // report kind only: pool list corruption
+#define ASAN_K_QUARANTINE       0xfe    // replace mode: freed block in the quarantine (EMU-3076)
 #define ASAN_K_DOUBLE_FREE      0xf0    // report kind only: free of a freed block (EMU-3075)
 #define ASAN_K_INVALID_FREE     0xf1    // report kind only: free of a non-block pointer (EMU-3075)
 
@@ -40,6 +41,7 @@ typedef struct AsanRegion {
 #define ASAN_MAX_SITES          16
 #define ASAN_MAX_BLOCKS         1024    // allocation records per execution (seq = index + 1)
 #define ASAN_MAX_SEGS           16      // regions listed on a `range:` line
+#define ASAN_MAX_CHUNKS         1024    // replace mode: backend chunks over all arenas
 
 // per-execution allocation record (wiki EMU-3074). [start, end) is the usable block, req the
 // requested size; seq counts allocations from 1; free_seq = 0 while the block is live. Caller
@@ -52,7 +54,7 @@ typedef struct AsanBlock {
     uint32_t lr;
     uint32_t free_seq;
     uint32_t free_lr;
-    uint32_t pad;
+    uint32_t bsize;             // replace mode: backend size incl. redzones (start - redzone)
 } __attribute__((packed, aligned(4))) AsanBlock;
 
 // one region of a multi-byte access: shadow kind (0 = addressable), seq of the live block
@@ -70,6 +72,20 @@ typedef struct AsanSite {
     uint32_t kind;
     uint32_t write;
 } __attribute__((packed, aligned(4))) AsanSite;
+
+// replace mode backend chunk (address-sorted, adjacent free chunks coalesced)
+typedef struct AsanChunk {
+    uint32_t start;
+    uint32_t len;
+    uint32_t free;
+    uint32_t arena;
+} __attribute__((packed, aligned(4))) AsanChunk;
+
+typedef struct AsanArena {
+    uint32_t pool;
+    uint32_t start;
+    uint32_t end;
+} __attribute__((packed, aligned(4))) AsanArena;
 
 typedef struct AsanState {
     // ---- configuration (written by the host before every run) -- offsets used by asm
@@ -128,6 +144,19 @@ typedef struct AsanState {
     uint32_t first_range_poisoned;
     uint32_t first_n_segs;      // may exceed ASAN_MAX_SEGS (list truncated)
     AsanSeg first_segs[ASAN_MAX_SEGS];
+    // ---- replace mode (NN_ASAN_ALLOC=replace, wiki EMU-3076); configuration written by the host
+    uint32_t replace;
+    uint32_t redzone;
+    uint32_t quarantine_size;
+    // runtime state, reset per execution
+    uint32_t n_arenas;
+    AsanArena arenas[ASAN_MAX_POOLS];
+    uint32_t n_chunks;
+    AsanChunk chunks[ASAN_MAX_CHUNKS];
+    uint32_t quarantine_used;
+    uint32_t q_head;            // FIFO of blocks[] indices, ring over ASAN_MAX_BLOCKS
+    uint32_t q_count;
+    uint32_t q[ASAN_MAX_BLOCKS];
 } __attribute__((packed, aligned(4))) AsanState;
 
 #endif  // ASAN_DEF_H

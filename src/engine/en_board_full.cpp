@@ -275,6 +275,9 @@ bool BoardFull::init_runtime_state() {
         as->halt = ac->halt;
         as->soft_crash = ac->soft_crash;
         as->nocov = ac->nocov;
+        as->replace = ac->replace;
+        as->redzone = ac->redzone;
+        as->quarantine_size = ac->quarantine;
         as->ram_base = ac->ram_base;
         as->ram_size = ac->ram_size;
         as->pool_size_off = ac->pool.size_off;
@@ -322,6 +325,7 @@ static const char *asan_kind_name(uint32_t k) {
     case ASAN_K_TAIL: return "pool-alloc-tail";
     case ASAN_K_CORRUPT: return "pool-corrupt";
     case ASAN_K_DOUBLE_FREE: return "freed";
+    case ASAN_K_QUARANTINE: return "quarantine";
     default: return "?";
     }
 }
@@ -335,6 +339,7 @@ static std::string asan_region_name(uint32_t kind, uint32_t seq) {
     case ASAN_K_HEADER: return "pool-header";
     case ASAN_K_FREE: return "pool-free";
     case ASAN_K_TAIL: return "past-requested";
+    case ASAN_K_QUARANTINE: return seq ? "freed#" + std::to_string(seq) : "quarantine";
     default: return "?";
     }
 }
@@ -384,9 +389,16 @@ bool BoardFull::asan_report(FILE *fp) {
         } else {
             // mem* interceptors report lr - 4, which is a trampoline address when the call was
             // relocated: map it back to the original call site
-            fprintf(fp, "==ASAN== oob-%s addr=0x%08x size=%u pc=0x%05x region=%s",
-                    as->first_write ? "write" : "read", as->first_addr, as->first_size,
-                    CONFIG.reloc_pc(as->first_pc), asan_kind_name(as->first_kind));
+            // replace mode: an access to a quarantined block is a use-after-free (EMU-3076)
+            if (as->first_kind == ASAN_K_QUARANTINE) {
+                fprintf(fp, "==ASAN== use-after-free addr=0x%08x size=%u pc=0x%05x region=%s",
+                        as->first_addr, as->first_size, CONFIG.reloc_pc(as->first_pc),
+                        asan_kind_name(as->first_kind));
+            } else {
+                fprintf(fp, "==ASAN== oob-%s addr=0x%08x size=%u pc=0x%05x region=%s",
+                        as->first_write ? "write" : "read", as->first_addr, as->first_size,
+                        CONFIG.reloc_pc(as->first_pc), asan_kind_name(as->first_kind));
+            }
             if (as->first_extra) fprintf(fp, " (mem* n=%u)", as->first_extra);
             fprintf(fp, "\n");
             if (as->first_has_block) {
@@ -415,6 +427,9 @@ bool BoardFull::asan_report(FILE *fp) {
             fprintf(fp, "==ASAN== site %s addr=0x%08x pc=0x%05x region=%s\n",
                     dbl ? "double-free" : "invalid-free", e->addr, CONFIG.reloc_pc(e->pc),
                     dbl ? "freed" : asan_region_name(e->size, 0).c_str());
+        } else if (e->kind == ASAN_K_QUARANTINE) {
+            fprintf(fp, "==ASAN== site use-after-free addr=0x%08x size=%u pc=0x%05x region=quarantine\n",
+                    e->addr, e->size, CONFIG.reloc_pc(e->pc));
         } else {
             fprintf(fp, "==ASAN== site oob-%s addr=0x%08x size=%u pc=0x%05x region=%s\n",
                     e->write ? "write" : "read", e->addr, e->size, CONFIG.reloc_pc(e->pc),

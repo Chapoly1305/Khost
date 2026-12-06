@@ -153,6 +153,23 @@ bool Config::load_from_file(int mode, std::string config_yml_path, std::string w
         if (env_get("ASAN_SOFT_CRASH")) _asan.soft_crash = std::string(env_get("ASAN_SOFT_CRASH")) == "1";
         if (asan_node["nocov"].IsDefined()) _asan.nocov = asan_node["nocov"].as<bool>();
         if (env_get("ASAN_NOCOV")) _asan.nocov = std::string(env_get("ASAN_NOCOV")) == "1";
+        // NN_ASAN_ALLOC = pool (default) | replace; NN_ASAN_REDZONE (default 16, rounded up to a
+        // multiple of 8 like LibAFL's frontend requires); NN_ASAN_QUARANTINE (bytes, default 4096)
+        if (const char *v = env_get("ASAN_ALLOC")) {
+            std::string m(v);
+            if (m == "replace") {
+                _asan.replace = true;
+            } else if (m != "pool") {
+                printf("ERROR | khost: NN_ASAN_ALLOC must be pool or replace, got %s\n", v);
+                return false;
+            }
+        }
+        if (const char *v = env_get("ASAN_REDZONE")) _asan.redzone = (uint32_t)std::stoul(v, nullptr, 0);
+        if (_asan.redzone % 8) {
+            printf("WARN  | khost: NN_ASAN_REDZONE %u rounded up to a multiple of 8\n", _asan.redzone);
+            _asan.redzone = (_asan.redzone + 7) & ~7u;
+        }
+        if (const char *v = env_get("ASAN_QUARANTINE")) _asan.quarantine = (uint32_t)std::stoul(v, nullptr, 0);
         if (asan_node["ram"].IsDefined()) {
             auto ram = asan_node["ram"].as<std::vector<uint32_t>>();
             _asan.ram_base = ram.at(0);

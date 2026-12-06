@@ -103,6 +103,7 @@ private:
     static std::map<uint32_t, std::vector<uint32_t>> *_hook_map;
     static std::set<uint32_t> _hooks_placed;
     static std::set<uint32_t> _break_addrs;
+    static std::set<uint32_t> _replace_fns;         // hooks that return to the caller (EMU-3076)
     static void init_static();
 };
 
