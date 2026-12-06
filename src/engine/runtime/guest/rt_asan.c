@@ -221,7 +221,7 @@ DMZ_CODE static void report_ex(uint32_t write, uint32_t addr, uint32_t size, uin
             S.first_extra = extra;
             if (kind != ASAN_K_CORRUPT) {
                 capture_block(blk == -2 ? nearest_block(addr) : blk);
-                if (extra || size > 4) {
+                if (kind >= ASAN_K_SOFT && (extra || size > 4)) {
                     capture_range(rstart, extra ? extra : size);
                 }
             }
@@ -398,14 +398,38 @@ DMZ_CODE void RUNTIME_asan_alloc_exit(uint32_t ret) {
     resync(S.pending_pool);
 }
 
-DMZ_CODE void RUNTIME_asan_free_entry(uint32_t pool, uint32_t p, uint32_t r2, uint32_t lr) {
-    (void)r2;
-    int idx = p ? live_find(p) : -1;
+/// free check (wiki EMU-3075): a live block is marked freed and 1 returned; free(NULL) returns
+/// 0; anything else is a hard double-free (pointer = start of a freed block) or invalid-free
+/// report (pc = caller LR) and returns 0
+DMZ_CODE static int free_check(uint32_t p, uint32_t lr) {
+    if (!p) {
+        return 0;
+    }
+    int idx = live_find(p);
     if (idx >= 0) {
         S.blocks[idx].free_seq = ++S.n_free;
         S.blocks[idx].free_lr = lr & ~1u;
         live_remove(p);
+        return 1;
     }
+    int f = freed_containing(p, 1);
+    if (f >= 0) {
+        report_ex(1, p, 0, lr & ~1u, ASAN_K_DOUBLE_FREE, 0, p, f);
+    } else if (!S.live_overflow) {
+        // region of the pointer: shadow kind (size field), or the live block it points into
+        uint32_t k = in_ram(p) ? RUNTIME_asan_shadow[p - S.ram_base] : 0;
+        int c = k ? -1 : live_containing(p);
+        if (S.hard == 0) {
+            S.first_region_seq = c >= 0 ? S.blocks[c].seq : 0;
+        }
+        report_ex(1, p, k, lr & ~1u, ASAN_K_INVALID_FREE, 0, p, -2);
+    }
+    return 0;
+}
+
+DMZ_CODE void RUNTIME_asan_free_entry(uint32_t pool, uint32_t p, uint32_t r2, uint32_t lr) {
+    (void)r2;
+    free_check(p, lr);
     S.in_alloc++;
     S.pending_pool = pool;
 }
@@ -458,7 +482,7 @@ DMZ_CODE void HAL_asan_reset() {
     S.in_alloc = S.pending_pool = S.pending_req = S.pending_lr = 0;
     S.n_pools = 0;
     S.n_alloc = S.n_free = S.n_blocks = S.n_live = S.live_overflow = 0;
-    S.first_has_block = S.first_range = S.first_n_segs = 0;
+    S.first_has_block = S.first_range = S.first_n_segs = S.first_region_seq = 0;
     for (int i = 0; i < 64; i++) {
         S.seen[i] = 0;
     }

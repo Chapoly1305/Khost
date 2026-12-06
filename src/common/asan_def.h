@@ -20,6 +20,8 @@
 #define ASAN_K_FREE             0xfb    // free pool memory
 #define ASAN_K_TAIL             0xfc    // allocated block past the requested size
 #define ASAN_K_CORRUPT          0xfd    // report kind only: pool list corruption
+#define ASAN_K_DOUBLE_FREE      0xf0    // report kind only: free of a freed block (EMU-3075)
+#define ASAN_K_INVALID_FREE     0xf1    // report kind only: free of a non-block pointer (EMU-3075)
 
 #define ASAN_MAX_REGIONS        16
 #define ASAN_MAX_POOLS          8
@@ -117,6 +119,7 @@ typedef struct AsanState {
     uint32_t n_live;            // live allocations, sorted by start (indices into blocks[])
     uint32_t live[ASAN_MAX_REQ];
     // first hard report: nearest block (snapshot at report time) and range scan
+    uint32_t first_region_seq;  // invalid-free: seq of the live block containing the pointer
     uint32_t first_has_block;
     AsanBlock first_block;
     uint32_t first_range;       // 1 if first_range_* are valid (mem* or > 4-byte access)

@@ -321,6 +321,7 @@ static const char *asan_kind_name(uint32_t k) {
     case ASAN_K_FREE: return "pool-free";
     case ASAN_K_TAIL: return "pool-alloc-tail";
     case ASAN_K_CORRUPT: return "pool-corrupt";
+    case ASAN_K_DOUBLE_FREE: return "freed";
     default: return "?";
     }
 }
@@ -369,6 +370,17 @@ bool BoardFull::asan_report(FILE *fp) {
     if (as->hard) {
         if (as->first_kind == ASAN_K_CORRUPT) {
             fprintf(fp, "==ASAN== pool-corrupt link=0x%08x pool=0x%08x\n", as->first_addr, as->first_extra);
+        } else if (as->first_kind == ASAN_K_DOUBLE_FREE || as->first_kind == ASAN_K_INVALID_FREE) {
+            // free checks (wiki EMU-3075): pc = caller LR; invalid-free keeps the shadow kind of
+            // the pointer in the size field
+            bool dbl = as->first_kind == ASAN_K_DOUBLE_FREE;
+            fprintf(fp, "==ASAN== %s addr=0x%08x pc=0x%05x region=%s\n",
+                    dbl ? "double-free" : "invalid-free", as->first_addr,
+                    CONFIG.reloc_pc(as->first_pc),
+                    dbl ? "freed" : asan_region_name(as->first_size, as->first_region_seq).c_str());
+            if (as->first_has_block) {
+                asan_print_block(fp, as->first_addr, &as->first_block);
+            }
         } else {
             // mem* interceptors report lr - 4, which is a trampoline address when the call was
             // relocated: map it back to the original call site
@@ -398,6 +410,11 @@ bool BoardFull::asan_report(FILE *fp) {
         AsanSite *e = &as->sites[i];
         if (e->kind == ASAN_K_CORRUPT) {
             fprintf(fp, "==ASAN== site pool-corrupt link=0x%08x\n", e->addr);
+        } else if (e->kind == ASAN_K_DOUBLE_FREE || e->kind == ASAN_K_INVALID_FREE) {
+            bool dbl = e->kind == ASAN_K_DOUBLE_FREE;
+            fprintf(fp, "==ASAN== site %s addr=0x%08x pc=0x%05x region=%s\n",
+                    dbl ? "double-free" : "invalid-free", e->addr, CONFIG.reloc_pc(e->pc),
+                    dbl ? "freed" : asan_region_name(e->size, 0).c_str());
         } else {
             fprintf(fp, "==ASAN== site oob-%s addr=0x%08x size=%u pc=0x%05x region=%s\n",
                     e->write ? "write" : "read", e->addr, e->size, CONFIG.reloc_pc(e->pc),
