@@ -66,6 +66,7 @@ typedef struct AsanState {
     AsanRegion regions[ASAN_MAX_REGIONS];
     uint32_t n_ignore;
     uint32_t ignore[ASAN_MAX_IGNORE];
+    uint32_t nocov;             // no coverage feedback for report sites (NN_ASAN_NOCOV=1)
     // ---- results (read by the host after the run)
     uint32_t hard;
     uint32_t soft;

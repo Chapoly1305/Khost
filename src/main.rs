@@ -1,33 +1,22 @@
+#[macro_use]
+pub mod nn_profile;
+
 use clap::{App, Arg};
 use std::{env, path::PathBuf};
-use std::{ffi::CString, fs::metadata, path::Path, time::Duration};
+use std::{ffi::CString, fs::metadata, path::Path};
 
 use libafl::{
     bolts::{
-        current_nanos,
         launcher::Launcher,
         os::Cores,
-        rands::StdRand,
         shmem::{ShMem, ShMemProvider, StdShMemProvider},
-        tuples::{tuple_list, Merge},
-        AsSlice, AsMutSlice,
+        AsMutSlice, AsSlice,
     },
-    corpus::{Corpus, OnDiskCorpus},
     events::EventConfig,
-    executors::{inprocess::InProcessExecutor, ExitKind, TimeoutExecutor},
-    feedback_or, feedback_and_fast,
-    feedbacks::{CrashFeedback, MapFeedbackState, MaxMapFeedback, TimeFeedback},
-    fuzzer::{Fuzzer, StdFuzzer},
+    executors::ExitKind,
     inputs::{BytesInput, HasTargetBytes},
     monitors::MultiMonitor,
-    mutators::{
-        scheduled::{havoc_mutations, tokens_mutations, StdScheduledMutator},
-        Tokens,
-    },
-    observers::{ConstMapObserver, HitcountsMapObserver, TimeObserver},
-    schedulers::{IndexesLenTimeMinimizerScheduler, QueueScheduler},
-    stages::mutational::StdMutationalStage,
-    state::{HasCorpus, HasMetadata, StdState},
+    state::StdState,
     Error,
 };
 
@@ -154,151 +143,60 @@ pub fn main() {
     // output monitor
     let monitor = MultiMonitor::new(|s| println!("{}", s));
 
-    let mut run_client = |state: Option<StdState<_, _, _, _, _>>,
-                        mut restarting_mgr,
-                        _size: usize| {
+    // shared near-native fuzz client (nn_profile.rs, identical in the SAFIREFUZZ fork, wiki EMU-3069)
+    let token_file = options.value_of("token-file");
+    let mut run_client = |state: Option<StdState<_, _, _, _, _>>, restarting_mgr, core: usize| {
         // check input directory
         let md = metadata(input_dir).expect("Failed to read specified Input directory");
         if !md.is_dir() {
             panic!("Specified Input Option does not seem to be a directory")
         }
 
-        let corpus_dirs = &[PathBuf::from(input_dir)];
-        let objective_dir = PathBuf::from(working_dir).join(PathBuf::from("./crashes"));
-        let queue_dir = PathBuf::from(working_dir).join(PathBuf::from("./queue"));
-
         const MAP_SIZE: usize = 1 << 16;
-
-        // The default, OS-specific privider for shared memory
+        // the coverage map shared with the engine (AFL-style shmem, read by en_board_full.cpp)
         let mut shmem_provider = StdShMemProvider::new().unwrap();
-
-        // The coverage map shared between observer and executor
         let shmem = shmem_provider.new_shmem(MAP_SIZE).unwrap();
-        let shmem = Box::leak(Box::new(shmem)); 
-        // let the forkserver know the shmid
+        let shmem = Box::leak(Box::new(shmem));
         shmem.write_to_env("__AFL_SHM_ID").unwrap();
         let shmem_buf = shmem.as_mut_slice();
 
-        // init engine
+        // init engine (it attaches the map from __AFL_SHM_ID)
         unsafe {
             if !init_execution(
                 config_path.as_bytes_with_nul().as_ptr(),
-                working_path.as_bytes_with_nul().as_ptr()
+                working_path.as_bytes_with_nul().as_ptr(),
             ) {
                 panic!("Failed to init board");
             }
         }
         println!("[*] INIT BOARD FINISH");
 
-        // Create an observation channel using the signals map
-        let edges_observer = HitcountsMapObserver::new(
-            ConstMapObserver::<_, MAP_SIZE>::new("shared_mem", shmem_buf)
-        );
-
-        // Create an observation channel to keep track of the execution time
-        let time_observer = TimeObserver::new("time");
-
-        // The state of the edges feedback.
-        let feedback_state = MapFeedbackState::with_observer(&edges_observer);
-
-        // Feedback to rate the interestingness of an input
-        // This one is composed by two Feedbacks in OR
-        let feedback = feedback_or!(
-            // New maximization map feedback linked to the edges observer and the feedback state
-            MaxMapFeedback::new_tracking(&feedback_state, &edges_observer, true, false),
-            // Time feedback, this one does not need a feedback state
-            TimeFeedback::new_with_observer(&time_observer)
-        );
-
-        // The state of the edges feedback for crashes.
-        let objective_state = MapFeedbackState::new("crash_edges", 1 << 16);
-
-        // A feedback to choose if an input is a solution or not
-        // We want to do the same crash deduplication that AFL does
-        let objective = feedback_and_fast!(
-            // Must be a crash
-            CrashFeedback::new(),
-            // Take it onlt if trigger new coverage over crashes
-            MaxMapFeedback::new(&objective_state, &edges_observer)
-        );
-
-        // create a State from scratch
-        let mut state = state.unwrap_or_else(|| {
-            StdState::new(
-                StdRand::with_seed(current_nanos()),
-                OnDiskCorpus::new(queue_dir).unwrap(),
-                OnDiskCorpus::new(objective_dir).unwrap(),
-                tuple_list!(feedback_state, objective_state),
-            )
-        });
-
-        // A queue policy to get testcasess from the corpus and minimize the time
-        let scheduler = IndexesLenTimeMinimizerScheduler::new(QueueScheduler::new());
-
-        // A fuzzer with feedbacks and a corpus scheduler
-        let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);
-
-        // The wrapped harness function, calling out to the LLVM-style harness
-        let mut harness = |input: &BytesInput| {
-            let target = input.target_bytes();
-            let buf = target.as_slice();
-            unsafe {
-                if !reset_execution(buf.as_ptr(), buf.len()) {
-                    return ExitKind::Crash;
+        // the engine's own alarm (setitimer, microseconds) is the effective timeout; the
+        // TimeoutExecutor uses the same ITIMER_REAL and is overridden by it
+        let timeout_us = (nn_profile::timeout_ms() * 1000) as i32;
+        nn_fuzz_client!(
+            state,
+            restarting_mgr,
+            core,
+            shmem_buf,
+            MAP_SIZE,
+            |input: &BytesInput| {
+                let target = input.target_bytes();
+                let buf = target.as_slice();
+                unsafe {
+                    if !reset_execution(buf.as_ptr(), buf.len()) {
+                        return ExitKind::Crash;
+                    }
+                    nn_profile::exit_kind(start_execution(timeout_us))
                 }
-                let ret = start_execution(10 * 1000);
-                match ret {
-                    0 => { ExitKind::Ok },
-                    1 => { ExitKind::Crash },
-                    2 => { ExitKind::Crash },
-                    3 => { ExitKind::Timeout},
-                    _ => { ExitKind::Crash },
-                }
+            },
+            input_dir,
+            PathBuf::from(working_dir),
+            token_file,
+            {
+                println!("[*] STARTING FUZZER");
             }
-        };
-
-        if options.is_present("token-file") && state.metadata().get::<Tokens>().is_none() {
-            println!("[+] Adding tokens to mutator dictionary");
-            state.add_metadata(Tokens::from_file(std::path::Path::new(
-                options.value_of("token-file").unwrap(),
-            ))?);
-        }
-
-        // Setup a basic mutator with a mutational stage
-        let mutator = StdScheduledMutator::new(havoc_mutations().merge(tokens_mutations()));
-        let mut stages = tuple_list!(StdMutationalStage::new(mutator));
-
-        // Create the executor for an in-process function with one observer for edge coverage and one for the execution time
-        let mut executor = TimeoutExecutor::new(
-            InProcessExecutor::new(
-                &mut harness,
-                tuple_list!(edges_observer, time_observer),
-                &mut fuzzer,
-                &mut state,
-                &mut restarting_mgr,
-            )?,
-            Duration::new(10000, 0),
-        );
-
-        println!("[*] STARTING FUZZER");
-
-        // In case the corpus is empty (on first run), reset
-        if state.corpus().count() < 1 {
-            state
-                .load_initial_inputs_forced(
-                    &mut fuzzer,
-                    &mut executor,
-                    &mut restarting_mgr,
-                    corpus_dirs,
-                )
-                .unwrap_or_else(|_| panic!("Failed to load initial corpus at {:?}", corpus_dirs));
-            println!("We imported {} inputs from disk.", state.corpus().count());
-        }
-        println!("[*] CROUPS LOAD");
-
-        println!("[*] FUZZER START");
-        fuzzer.fuzz_loop(&mut stages, &mut executor, &mut state, &mut restarting_mgr)?;
-        Ok(())
+        )
     };
 
     println!("[*] BUILDING FUZZER");
@@ -309,7 +207,7 @@ pub fn main() {
         .run_client(&mut run_client)
         .cores(&cores)
         .broker_port(broker_port)
-        //.stdout_file(Some("/dev/null"))
+        .stdout_file(nn_profile::client_stdout())
         .build()
         .launch()
     {

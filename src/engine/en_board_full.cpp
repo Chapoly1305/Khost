@@ -274,6 +274,7 @@ bool BoardFull::init_runtime_state() {
         as->enabled = 1;
         as->halt = ac->halt;
         as->soft_crash = ac->soft_crash;
+        as->nocov = ac->nocov;
         as->ram_base = ac->ram_base;
         as->ram_size = ac->ram_size;
         as->pool_size_off = ac->pool.size_off;
@@ -286,9 +287,25 @@ bool BoardFull::init_runtime_state() {
             as->regions[i].len = ac->regions[i].len;
             as->regions[i].kind = ac->regions[i].kind;
         }
-        as->n_ignore = ac->ignore.size();
-        for (size_t i = 0; i < ac->ignore.size(); i++) {
-            as->ignore[i] = ac->ignore[i];
+        // ignore PCs are firmware addresses; the runtime sees relocated code at its trampoline
+        // address (mem* interceptors report lr - 4), so add every address that maps back to an
+        // ignored PC through the reloc maps (the same maps asan_report uses for printing)
+        std::vector<uint32_t> ign(ac->ignore.begin(), ac->ignore.end());
+        for (uint32_t pc: ac->ignore) {
+            for (auto *m: {CONFIG.reloc_map(), CONFIG.additional_reloc_map()}) {
+                for (const auto &[from, to]: *m) {
+                    if (to == pc && from != pc) ign.push_back(from);
+                }
+            }
+        }
+        if (ign.size() > ASAN_MAX_IGNORE) {
+            printf("WARN  | khost: asan ignore list truncated to %d of %zu addresses\n",
+                   ASAN_MAX_IGNORE, ign.size());
+            ign.resize(ASAN_MAX_IGNORE);
+        }
+        as->n_ignore = ign.size();
+        for (size_t i = 0; i < ign.size(); i++) {
+            as->ignore[i] = ign[i];
         }
     }
     flush_memory(RT_FULL_asan_state, sizeof(AsanState));

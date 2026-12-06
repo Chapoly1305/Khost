@@ -83,7 +83,9 @@ DMZ_CODE static void report(uint32_t write, uint32_t addr, uint32_t size, uint32
                 e->write = write;
             }
             S.n_sites++;
-            RUNTIME_firmware_state.coverage_map[(key >> 7) & (COVERAGE_MAP_SIZE - 1)]++;
+            if (!S.nocov) {
+                RUNTIME_firmware_state.coverage_map[(key >> 7) & (COVERAGE_MAP_SIZE - 1)]++;
+            }
             break;
         }
     }

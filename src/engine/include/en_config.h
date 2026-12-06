@@ -56,6 +56,7 @@ struct AsanConfig {
     bool enabled = false;
     bool halt = false;
     bool soft_crash = false;
+    bool nocov = false;
     uint32_t ram_base = 0x20000000;
     uint32_t ram_size = 0x10000;
     bool has_pool = false;

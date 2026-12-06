@@ -134,16 +134,25 @@ bool Config::load_from_file(int mode, std::string config_yml_path, std::string w
         }
     }
 
-    // "asan" configures the redzone sanitizer (KHOST_ASAN=0 in the environment disables it)
+    // "asan" configures the redzone sanitizer. Environment switches, same names and defaults as
+    // the SAFIREFUZZ fork (wiki EMU-3069): NN_ASAN=0 disables it; NN_ASAN_HALT, NN_ASAN_SOFT_CRASH,
+    // NN_ASAN_NOCOV = 1/0 override the yml; NN_ASAN_IGNORE = comma-separated hex PCs, added to
+    // the yml list. The older KHOST_ASAN* names are read when the NN_ name is unset.
+    auto env_get = [](const char *name) -> const char * {
+        const char *v = getenv((std::string("NN_") + name).c_str());
+        return v ? v : getenv((std::string("KHOST_") + name).c_str());
+    };
     _asan = AsanConfig();
     YAML::Node asan_node = config["asan"];
     if (asan_node.IsDefined() && !asan_node.IsNull()) {
-        const char *env = getenv("KHOST_ASAN");
+        const char *env = env_get("ASAN");
         _asan.enabled = !(env && std::string(env) == "0");
         if (asan_node["halt"].IsDefined()) _asan.halt = asan_node["halt"].as<bool>();
-        if (getenv("KHOST_ASAN_HALT")) _asan.halt = std::string(getenv("KHOST_ASAN_HALT")) == "1";
+        if (env_get("ASAN_HALT")) _asan.halt = std::string(env_get("ASAN_HALT")) == "1";
         if (asan_node["soft_crash"].IsDefined()) _asan.soft_crash = asan_node["soft_crash"].as<bool>();
-        if (getenv("KHOST_ASAN_SOFT_CRASH")) _asan.soft_crash = std::string(getenv("KHOST_ASAN_SOFT_CRASH")) == "1";
+        if (env_get("ASAN_SOFT_CRASH")) _asan.soft_crash = std::string(env_get("ASAN_SOFT_CRASH")) == "1";
+        if (asan_node["nocov"].IsDefined()) _asan.nocov = asan_node["nocov"].as<bool>();
+        if (env_get("ASAN_NOCOV")) _asan.nocov = std::string(env_get("ASAN_NOCOV")) == "1";
         if (asan_node["ram"].IsDefined()) {
             auto ram = asan_node["ram"].as<std::vector<uint32_t>>();
             _asan.ram_base = ram.at(0);
@@ -176,6 +185,17 @@ bool Config::load_from_file(int mode, std::string config_yml_path, std::string w
             }
         }
         if (asan_node["ignore"].IsDefined()) _asan.ignore = asan_node["ignore"].as<std::vector<uint32_t>>();
+        if (const char *list = env_get("ASAN_IGNORE")) {
+            std::string l(list);
+            size_t pos = 0;
+            while (pos < l.size()) {
+                size_t end = l.find(',', pos);
+                if (end == std::string::npos) end = l.size();
+                std::string tok = l.substr(pos, end - pos);
+                if (!tok.empty()) _asan.ignore.push_back((uint32_t)std::stoul(tok, nullptr, 16));
+                pos = end + 1;
+            }
+        }
         if (_asan.ram_size > ASAN_SHADOW_MAX || _asan.regions.size() > ASAN_MAX_REGIONS
             || _asan.ignore.size() > ASAN_MAX_IGNORE) {
             printf("ERROR | khost: asan config exceeds the runtime limits\n");
