@@ -86,6 +86,8 @@ add_executable(${PROFILE}_${VERSION}_runtime
     rt_systick.c
     rt_sysctl.c
     rt_emu.c
+    rt_asan.c
+    rt_asan_asm.S
     rt_trigger.c
     rt_fault.c
     rt_harness.c

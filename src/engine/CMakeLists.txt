@@ -58,6 +58,9 @@ set(RUNTIME_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/guest/rt_emu.c
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/guest/rt_trigger.c
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/guest/rt_fault.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/guest/rt_asan.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/guest/rt_asan_asm.S
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common/asan_def.h
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/guest/rt_harness.c
 )
 add_custom_command(
@@ -116,6 +119,7 @@ add_library(engine STATIC
     loader/trampoline.cpp
     loader/disasm.cpp
     loader/coverage.cpp
+    loader/asan_block.cpp
     # runtime
     ${AUTOGEN_FULL_RT}
     ${AUTOGEN_PARA_RT}
@@ -145,6 +149,7 @@ add_library(engine-debug STATIC
     loader/trampoline.cpp
     loader/disasm.cpp
     loader/coverage.cpp
+    loader/asan_block.cpp
     # runtime
     ${AUTOGEN_FULL_RT_DEBUG}
     ${AUTOGEN_PARA_RT_DEBUG}

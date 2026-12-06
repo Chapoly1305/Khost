@@ -443,6 +443,9 @@ void single_run() {
     } 
 
     int ret = exec(option.timeout);
+    if (option.mode == "full") {
+        dynamic_cast<khost::BoardFull *>(board)->asan_report(stdout);
+    }
     switch (ret)
     {
     case EXIT_OK:
@@ -533,6 +536,27 @@ void multi_run() {
         if (ret == EXIT_FIRMWARE_CRASH || ret == EXIT_INTERNAL_CRASH) {
             total_crash++;
             add_crash_trace(file_path);
+        }
+        // KHOST_PER_INPUT=1: one line per input (exit code, FNV-1a of a guest memory range given
+        // by KHOST_RAMHASH=base:size), then the asan report; for differential runs
+        if (getenv("KHOST_PER_INPUT")) {
+            uint64_t hash = 0xcbf29ce484222325ull;
+            const char *rh = getenv("KHOST_RAMHASH");
+            if (rh) {
+                uint32_t base = 0, len = 0;
+                sscanf(rh, "%x:%x", &base, &len);
+                board->flush_memory(base, len);
+                uint8_t *p = (uint8_t *)board->gpa_to_hva(base);
+                for (uint32_t i = 0; p && i < len; i++) {
+                    hash = (hash ^ p[i]) * 0x100000001b3ull;
+                }
+            }
+            printf("INPUT %s ret=%d ramhash=%016llx\n", entry.second.path().filename().c_str(), ret,
+                   (unsigned long long)hash);
+            if (option.mode == "full") {
+                dynamic_cast<khost::BoardFull *>(board)->asan_report(stdout);
+            }
+            fflush(stdout);
         }
         delete[] buffer;
 

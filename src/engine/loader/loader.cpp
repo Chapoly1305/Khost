@@ -1,5 +1,6 @@
 #include "en_global.h"
 #include "loader.h"
+#include "asan_block.h"
 #include "en_board.h"
 #include "en_config.h"
 #if KVM_OPEN_DEBUG
@@ -85,10 +86,32 @@ void Loader::load() {
     }
 
 #ifndef RUN_PROFILE
-    for (auto block: *CONFIG.basic_blocks()) {
-        _additions.push_back(
-            new TrampolineAddition(this, code_bin_buffer, block)
-        );
+    if (CONFIG.asan()->enabled) {
+        // redzone sanitizer: per-block rewriting with check stubs (asan_block.h)
+        if (CONFIG.mode() != FULL_MODE) {
+            printf("ERROR | khost: asan is only supported in full mode\n");
+            abort();
+        }
+        for (auto block: *CONFIG.basic_blocks()) {
+            _additions.push_back(
+                new AsanBlockAddition(this, code_bin_buffer, block)
+            );
+        }
+        AsanBlockAddition::print_stats();
+        auto unplaced = AsanBlockAddition::unplaced_hooks();
+        for (auto a: unplaced) {
+            printf("ERROR | khost: asan call hook 0x%08x is not on a relocatable instruction "
+                   "inside a basic block\n", a);
+        }
+        if (!unplaced.empty()) {
+            abort();
+        }
+    } else {
+        for (auto block: *CONFIG.basic_blocks()) {
+            _additions.push_back(
+                new TrampolineAddition(this, code_bin_buffer, block)
+            );
+        }
     }
 #endif
 

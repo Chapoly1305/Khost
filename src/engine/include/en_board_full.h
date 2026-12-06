@@ -23,6 +23,8 @@ public:
     inline CPUFull *cpu() { return _cpu; }
     virtual FirmwareState *firmware_state() override;
     virtual void reset_firmware_state() override;
+    // redzone sanitizer result of the last run (asan_def.h); false if asan is off
+    bool asan_report(FILE *fp);
 
     // statefile and fuzzware model
     bool create_statefile(std::string file_path);

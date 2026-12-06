@@ -36,6 +36,43 @@ struct FirmwareInfo {
     uint32_t addr_excp_handler_start[ARMv7A_VEC_MAX];
 };
 
+// redzone sanitizer configuration (yml section `asan:`), see common/asan_def.h
+struct AsanPoolConfig {
+    uint32_t alloc_entry = 0;   // alloc(pool, n) entry: r0 = pool, r1 = n
+    uint32_t alloc_exit = 0;    // reached on every alloc return path, r0 = result
+    uint32_t free_entry = 0;    // free(pool, ptr) entry
+    uint32_t free_exit = 0;     // reached on every free return path
+    uint32_t size_off = 4;
+    uint32_t free_head_off = 20;
+    uint32_t alloc_head_off = 24;
+    uint32_t ctrl_size = 32;
+};
+struct AsanRegionConfig {
+    uint32_t start;
+    uint32_t len;
+    uint32_t kind;
+};
+struct AsanConfig {
+    bool enabled = false;
+    bool halt = false;
+    bool soft_crash = false;
+    uint32_t ram_base = 0x20000000;
+    uint32_t ram_size = 0x10000;
+    bool has_pool = false;
+    AsanPoolConfig pool;
+    std::vector<uint32_t> memcpy_fns;
+    std::vector<uint32_t> memset_fns;
+    std::vector<std::pair<uint32_t, uint32_t>> skip;
+    std::vector<AsanRegionConfig> regions;
+    std::vector<uint32_t> ignore;
+    bool skipped(uint32_t addr) const {
+        for (auto &r: skip) {
+            if (addr >= r.first && addr < r.second) return true;
+        }
+        return false;
+    }
+};
+
 // basic block
 struct BasicBlock {
     uint32_t start;
@@ -98,6 +135,9 @@ public:
     }
     inline uint32_t time_measure_end_addr() { 
         return _time_measure_end_addr; 
+    }
+    inline AsanConfig *asan() {
+        return &_asan;
     }
     inline std::vector<BasicBlock> *basic_blocks() {
         return &_basic_blocks;
@@ -289,6 +329,9 @@ private:
 
     // hal hooks
     std::vector<std::pair<uint32_t, std::string>> _hal_hooks;
+
+    // redzone sanitizer
+    AsanConfig _asan;
 
     Config() {
         _option_save_rewrite_result = false;

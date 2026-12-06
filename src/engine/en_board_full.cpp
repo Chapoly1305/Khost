@@ -1,4 +1,5 @@
 #include "en_board_full.h"
+#include "asan_def.h"
 #if KVM_OPEN_DEBUG
     #include "autogen_rt_full_debug.h"
 #else
@@ -264,7 +265,80 @@ bool BoardFull::init_runtime_state() {
 
     // set output config
     write_u32(RT_FULL_output_option, CONFIG.option_output_target());
-    
+
+    // redzone sanitizer configuration (results are cleared per run by HAL_asan_reset)
+    AsanState *as = (AsanState *)gpa_to_hva(RT_FULL_asan_state);
+    memset(as, 0, sizeof(AsanState));
+    AsanConfig *ac = CONFIG.asan();
+    if (ac->enabled) {
+        as->enabled = 1;
+        as->halt = ac->halt;
+        as->soft_crash = ac->soft_crash;
+        as->ram_base = ac->ram_base;
+        as->ram_size = ac->ram_size;
+        as->pool_size_off = ac->pool.size_off;
+        as->pool_free_head_off = ac->pool.free_head_off;
+        as->pool_alloc_head_off = ac->pool.alloc_head_off;
+        as->pool_ctrl_size = ac->pool.ctrl_size;
+        as->n_regions = ac->regions.size();
+        for (size_t i = 0; i < ac->regions.size(); i++) {
+            as->regions[i].start = ac->regions[i].start;
+            as->regions[i].len = ac->regions[i].len;
+            as->regions[i].kind = ac->regions[i].kind;
+        }
+        as->n_ignore = ac->ignore.size();
+        for (size_t i = 0; i < ac->ignore.size(); i++) {
+            as->ignore[i] = ac->ignore[i];
+        }
+    }
+    flush_memory(RT_FULL_asan_state, sizeof(AsanState));
+
+    return true;
+}
+
+static const char *asan_kind_name(uint32_t k) {
+    switch (k) {
+    case ASAN_K_SOFT: return "soft-redzone";
+    case ASAN_K_REDZONE: return "redzone";
+    case ASAN_K_HEADER: return "pool-header";
+    case ASAN_K_FREE: return "pool-free";
+    case ASAN_K_TAIL: return "pool-alloc-tail";
+    case ASAN_K_CORRUPT: return "pool-corrupt";
+    default: return "?";
+    }
+}
+
+bool BoardFull::asan_report(FILE *fp) {
+    if (!CONFIG.asan()->enabled) {
+        return false;
+    }
+    flush_memory(RT_FULL_asan_state, sizeof(AsanState));
+    AsanState *as = (AsanState *)gpa_to_hva(RT_FULL_asan_state);
+    if (as->hard) {
+        if (as->first_kind == ASAN_K_CORRUPT) {
+            fprintf(fp, "==ASAN== pool-corrupt link=0x%08x pool=0x%08x\n", as->first_addr, as->first_extra);
+        } else {
+            // mem* interceptors report lr - 4, which is a trampoline address when the call was
+            // relocated: map it back to the original call site
+            fprintf(fp, "==ASAN== oob-%s addr=0x%08x size=%u pc=0x%05x region=%s",
+                    as->first_write ? "write" : "read", as->first_addr, as->first_size,
+                    CONFIG.reloc_pc(as->first_pc), asan_kind_name(as->first_kind));
+            if (as->first_extra) fprintf(fp, " (mem* n=%u)", as->first_extra);
+            fprintf(fp, "\n");
+        }
+    }
+    for (uint32_t i = 0; i < as->n_sites && i < ASAN_MAX_SITES; i++) {
+        AsanSite *e = &as->sites[i];
+        if (e->kind == ASAN_K_CORRUPT) {
+            fprintf(fp, "==ASAN== site pool-corrupt link=0x%08x\n", e->addr);
+        } else {
+            fprintf(fp, "==ASAN== site oob-%s addr=0x%08x size=%u pc=0x%05x region=%s\n",
+                    e->write ? "write" : "read", e->addr, e->size, CONFIG.reloc_pc(e->pc),
+                    asan_kind_name(e->kind));
+        }
+    }
+    fprintf(fp, "==ASAN== summary hard=%u soft=%u sites=%u pools=%u\n",
+            as->hard, as->soft, as->n_sites, as->n_pools);
     return true;
 }
 

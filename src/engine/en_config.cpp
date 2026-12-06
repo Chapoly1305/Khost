@@ -1,5 +1,7 @@
 #include "en_config.h"
 #include "loader.h"
+#include "asan_def.h"
+#include <cstdlib>
 #include <iostream>
 #include <fstream>
 #include <yaml-cpp/yaml.h>
@@ -129,6 +131,55 @@ bool Config::load_from_file(int mode, std::string config_yml_path, std::string w
             uint32_t addr = hal_hook_item.first.as<uint32_t>();
             std::string name = hal_hook_item.second.as<std::string>();
             _hal_hooks.push_back(std::make_pair(addr, name));
+        }
+    }
+
+    // "asan" configures the redzone sanitizer (KHOST_ASAN=0 in the environment disables it)
+    _asan = AsanConfig();
+    YAML::Node asan_node = config["asan"];
+    if (asan_node.IsDefined() && !asan_node.IsNull()) {
+        const char *env = getenv("KHOST_ASAN");
+        _asan.enabled = !(env && std::string(env) == "0");
+        if (asan_node["halt"].IsDefined()) _asan.halt = asan_node["halt"].as<bool>();
+        if (getenv("KHOST_ASAN_HALT")) _asan.halt = std::string(getenv("KHOST_ASAN_HALT")) == "1";
+        if (asan_node["soft_crash"].IsDefined()) _asan.soft_crash = asan_node["soft_crash"].as<bool>();
+        if (getenv("KHOST_ASAN_SOFT_CRASH")) _asan.soft_crash = std::string(getenv("KHOST_ASAN_SOFT_CRASH")) == "1";
+        if (asan_node["ram"].IsDefined()) {
+            auto ram = asan_node["ram"].as<std::vector<uint32_t>>();
+            _asan.ram_base = ram.at(0);
+            _asan.ram_size = ram.at(1);
+        }
+        YAML::Node pool = asan_node["pool"];
+        if (pool.IsDefined() && !pool.IsNull()) {
+            _asan.has_pool = true;
+            _asan.pool.alloc_entry = pool["alloc_entry"].as<uint32_t>();
+            _asan.pool.alloc_exit = pool["alloc_exit"].as<uint32_t>();
+            _asan.pool.free_entry = pool["free_entry"].as<uint32_t>();
+            _asan.pool.free_exit = pool["free_exit"].as<uint32_t>();
+            if (pool["size_off"].IsDefined()) _asan.pool.size_off = pool["size_off"].as<uint32_t>();
+            if (pool["free_head_off"].IsDefined()) _asan.pool.free_head_off = pool["free_head_off"].as<uint32_t>();
+            if (pool["alloc_head_off"].IsDefined()) _asan.pool.alloc_head_off = pool["alloc_head_off"].as<uint32_t>();
+            if (pool["ctrl_size"].IsDefined()) _asan.pool.ctrl_size = pool["ctrl_size"].as<uint32_t>();
+        }
+        if (asan_node["memcpy"].IsDefined()) _asan.memcpy_fns = asan_node["memcpy"].as<std::vector<uint32_t>>();
+        if (asan_node["memset"].IsDefined()) _asan.memset_fns = asan_node["memset"].as<std::vector<uint32_t>>();
+        if (asan_node["skip"].IsDefined()) {
+            for (auto r: asan_node["skip"]) {
+                auto v = r.as<std::vector<uint32_t>>();
+                _asan.skip.push_back(std::make_pair(v.at(0), v.at(1)));
+            }
+        }
+        if (asan_node["regions"].IsDefined()) {
+            for (auto r: asan_node["regions"]) {
+                auto v = r.as<std::vector<uint32_t>>();
+                _asan.regions.push_back(AsanRegionConfig{v.at(0), v.at(1), v.at(2)});
+            }
+        }
+        if (asan_node["ignore"].IsDefined()) _asan.ignore = asan_node["ignore"].as<std::vector<uint32_t>>();
+        if (_asan.ram_size > ASAN_SHADOW_MAX || _asan.regions.size() > ASAN_MAX_REGIONS
+            || _asan.ignore.size() > ASAN_MAX_IGNORE) {
+            printf("ERROR | khost: asan config exceeds the runtime limits\n");
+            return false;
         }
     }
 
