@@ -23,7 +23,7 @@
 
 #define ASAN_MAX_REGIONS        16
 #define ASAN_MAX_POOLS          8
-#define ASAN_MAX_REQ            256
+#define ASAN_MAX_REQ            256     // live allocations tracked at once
 #define ASAN_MAX_IGNORE         16
 
 // packed site argument of the check routine: (orig_pc << 9) | (write << 8) | size
@@ -36,6 +36,30 @@ typedef struct AsanRegion {
 } __attribute__((packed, aligned(4))) AsanRegion;
 
 #define ASAN_MAX_SITES          16
+#define ASAN_MAX_BLOCKS         1024    // allocation records per execution (seq = index + 1)
+#define ASAN_MAX_SEGS           16      // regions listed on a `range:` line
+
+// per-execution allocation record (wiki EMU-3074). [start, end) is the usable block, req the
+// requested size; seq counts allocations from 1; free_seq = 0 while the block is live. Caller
+// addresses are the guest LR at the hook with the Thumb bit cleared (host maps relocated code).
+typedef struct AsanBlock {
+    uint32_t start;
+    uint32_t end;
+    uint32_t req;
+    uint32_t seq;
+    uint32_t lr;
+    uint32_t free_seq;
+    uint32_t free_lr;
+    uint32_t pad;
+} __attribute__((packed, aligned(4))) AsanBlock;
+
+// one region of a multi-byte access: shadow kind (0 = addressable), seq of the live block
+// (kind 0, another block than the one the range starts in) or 0
+typedef struct AsanSeg {
+    uint32_t len;
+    uint32_t kind;
+    uint32_t seq;
+} __attribute__((packed, aligned(4))) AsanSeg;
 
 typedef struct AsanSite {
     uint32_t pc;
@@ -44,11 +68,6 @@ typedef struct AsanSite {
     uint32_t kind;
     uint32_t write;
 } __attribute__((packed, aligned(4))) AsanSite;
-
-typedef struct AsanReq {
-    uint32_t ptr;
-    uint32_t n;
-} __attribute__((packed, aligned(4))) AsanReq;
 
 typedef struct AsanState {
     // ---- configuration (written by the host before every run) -- offsets used by asm
@@ -84,11 +103,28 @@ typedef struct AsanState {
     uint32_t pending_req;
     uint32_t n_pools;
     uint32_t pools[ASAN_MAX_POOLS];
-    uint32_t n_req;
-    AsanReq req[ASAN_MAX_REQ];
     uint32_t seen[64];          // tiny hash set of reported (pc, kind, write)
     uint32_t dirty_lo;          // shadow offsets poisoned since the last reset
     uint32_t dirty_hi;
+    // ---- allocation tracking and report detail (wiki EMU-3074); appended so the offsets above
+    // (used by rt_asan_asm.S) are unchanged
+    uint32_t pending_lr;
+    uint32_t n_alloc;           // allocations this execution (last seq)
+    uint32_t n_free;            // frees of live blocks this execution (last free seq)
+    uint32_t n_blocks;          // records in blocks[] (min(n_alloc, ASAN_MAX_BLOCKS))
+    uint32_t live_overflow;     // a live allocation could not be tracked (tables full)
+    AsanBlock blocks[ASAN_MAX_BLOCKS];
+    uint32_t n_live;            // live allocations, sorted by start (indices into blocks[])
+    uint32_t live[ASAN_MAX_REQ];
+    // first hard report: nearest block (snapshot at report time) and range scan
+    uint32_t first_has_block;
+    AsanBlock first_block;
+    uint32_t first_range;       // 1 if first_range_* are valid (mem* or > 4-byte access)
+    uint32_t first_range_start;
+    uint32_t first_range_len;
+    uint32_t first_range_poisoned;
+    uint32_t first_n_segs;      // may exceed ASAN_MAX_SEGS (list truncated)
+    AsanSeg first_segs[ASAN_MAX_SEGS];
 } __attribute__((packed, aligned(4))) AsanState;
 
 #endif  // ASAN_DEF_H

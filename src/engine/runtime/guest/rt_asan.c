@@ -40,8 +40,166 @@ DMZ_CODE static void shadow_set(uint32_t start, uint32_t len, uint8_t kind) {
     }
 }
 
-DMZ_CODE static void report(uint32_t write, uint32_t addr, uint32_t size, uint32_t pc,
-                            uint32_t kind, uint32_t extra) {
+// ---- allocation tracking (wiki EMU-3074) ----------------------------------------------------
+// blocks[] holds every allocation of this execution (seq = index + 1); live[] is the sorted list
+// of live allocations (by start), searched by bisection, in the manner of LibAFL
+// crates/libafl_asan/src/tracking/guest.rs (MIT).
+
+/// index into live[] of the first entry whose block starts at or after a
+DMZ_CODE static uint32_t live_lower(uint32_t a) {
+    uint32_t lo = 0, hi = S.n_live;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (S.blocks[S.live[mid]].start < a) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
+/// blocks[] index of the live block starting exactly at p, or -1
+DMZ_CODE static int live_find(uint32_t p) {
+    uint32_t i = live_lower(p);
+    if (i < S.n_live && S.blocks[S.live[i]].start == p) {
+        return (int)S.live[i];
+    }
+    return -1;
+}
+
+/// blocks[] index of the live block containing a, or -1
+DMZ_CODE static int live_containing(uint32_t a) {
+    uint32_t i = live_lower(a + 1);         // first block starting after a
+    if (i == 0) {
+        return -1;
+    }
+    AsanBlock *b = &S.blocks[S.live[i - 1]];
+    return a >= b->start && a < b->end ? (int)S.live[i - 1] : -1;
+}
+
+DMZ_CODE static void live_remove(uint32_t p) {
+    uint32_t i = live_lower(p);
+    if (i < S.n_live && S.blocks[S.live[i]].start == p) {
+        for (; i + 1 < S.n_live; i++) S.live[i] = S.live[i + 1];
+        S.n_live--;
+    }
+}
+
+/// new allocation record; returns its index or -1 when the tables are full
+DMZ_CODE static int track_alloc(uint32_t p, uint32_t end, uint32_t req, uint32_t lr) {
+    S.n_alloc++;
+    live_remove(p);                         // a block handed out twice replaces the old record
+    if (S.n_blocks >= ASAN_MAX_BLOCKS || S.n_live >= ASAN_MAX_REQ) {
+        S.live_overflow = 1;
+        return -1;
+    }
+    int idx = (int)S.n_blocks++;
+    AsanBlock *b = &S.blocks[idx];
+    b->start = p;
+    b->end = end < p ? p : end;
+    b->req = req;
+    b->seq = S.n_alloc;
+    b->lr = lr & ~1u;
+    b->free_seq = 0;
+    b->free_lr = 0;
+    b->pad = 0;
+    uint32_t i = live_lower(p);
+    for (uint32_t j = S.n_live; j > i; j--) S.live[j] = S.live[j - 1];
+    S.live[i] = (uint32_t)idx;
+    S.n_live++;
+    return idx;
+}
+
+/// most recent freed record containing a (start == a if exact), or -1
+DMZ_CODE static int freed_containing(uint32_t a, int exact) {
+    for (int i = (int)S.n_blocks - 1; i >= 0; i--) {
+        AsanBlock *b = &S.blocks[i];
+        if (!b->free_seq) continue;
+        if (exact ? b->start == a : (a >= b->start && (a < b->end || (a == b->start)))) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/// nearest block of an address: the live block containing it, else the most recent freed block
+/// containing it, else the closest allocated-or-freed block (below wins a tie)
+DMZ_CODE static int nearest_block(uint32_t a) {
+    int i = live_containing(a);
+    if (i >= 0) return i;
+    i = freed_containing(a, 0);
+    if (i >= 0) return i;
+    int best = -1;
+    uint32_t best_d = 0xffffffffu;
+    int best_below = 0;
+    for (int k = (int)S.n_blocks - 1; k >= 0; k--) {
+        AsanBlock *b = &S.blocks[k];
+        int below = b->end <= a;
+        uint32_t d = below ? a - b->end : b->start - a;
+        int live = b->free_seq == 0;
+        int better = best < 0 || d < best_d || (d == best_d && below && !best_below)
+                     || (d == best_d && below == best_below && live && S.blocks[best].free_seq);
+        if (better) {
+            best = k;
+            best_d = d;
+            best_below = below;
+        }
+    }
+    return best;
+}
+
+/// snapshot the block of the first hard report
+DMZ_CODE static void capture_block(int idx) {
+    S.first_has_block = idx >= 0;
+    if (idx >= 0) {
+        // word copy (a struct assignment may become a memcpy call into the protected runtime)
+        volatile uint32_t *d = (volatile uint32_t *)&S.first_block;
+        volatile uint32_t *src = (volatile uint32_t *)&S.blocks[idx];
+        for (uint32_t i = 0; i < sizeof(AsanBlock) / 4; i++) d[i] = src[i];
+    }
+}
+
+/// range scan of the first hard multi-byte access: every byte, regions in address order
+DMZ_CODE static void capture_range(uint32_t start, uint32_t len) {
+    S.first_range = 1;
+    S.first_range_start = start;
+    S.first_range_len = len;
+    S.first_range_poisoned = 0;
+    S.first_n_segs = 0;
+    volatile uint8_t *sh = RUNTIME_asan_shadow;
+    int home = in_ram(start) ? live_containing(start) : -1;
+    int cached = -1;
+    uint32_t cur_kind = 0xffffffffu, cur_seq = 0;
+    for (uint32_t i = 0; i < len; i++) {
+        uint32_t b = start + i;
+        uint32_t k = 0, seq = 0;
+        if (in_ram(b)) {
+            k = sh[b - S.ram_base];
+            if (k) {
+                S.first_range_poisoned++;
+            } else {
+                if (cached < 0 || b < S.blocks[cached].start || b >= S.blocks[cached].end) {
+                    cached = live_containing(b);
+                }
+                if (cached >= 0 && cached != home) seq = S.blocks[cached].seq;
+            }
+        }
+        if (k == cur_kind && seq == cur_seq) {
+            if (S.first_n_segs <= ASAN_MAX_SEGS) S.first_segs[S.first_n_segs - 1].len++;
+            continue;
+        }
+        cur_kind = k;
+        cur_seq = seq;
+        if (S.first_n_segs < ASAN_MAX_SEGS) {
+            S.first_segs[S.first_n_segs].len = 1;
+            S.first_segs[S.first_n_segs].kind = k;
+            S.first_segs[S.first_n_segs].seq = seq;
+        }
+        S.first_n_segs++;
+    }
+}
+
+/// record a report. addr = first bad byte; [rstart, rstart + size) = the whole access;
+/// extra = mem* length (0 otherwise); blk = block for the detail lines (-2 = nearest of addr)
+DMZ_CODE static void report_ex(uint32_t write, uint32_t addr, uint32_t size, uint32_t pc,
+                               uint32_t kind, uint32_t extra, uint32_t rstart, int blk) {
     if (S.in_alloc) {
         return;
     }
@@ -61,6 +219,12 @@ DMZ_CODE static void report(uint32_t write, uint32_t addr, uint32_t size, uint32
             S.first_kind = kind;
             S.first_write = write;
             S.first_extra = extra;
+            if (kind != ASAN_K_CORRUPT) {
+                capture_block(blk == -2 ? nearest_block(addr) : blk);
+                if (extra || size > 4) {
+                    capture_range(rstart, extra ? extra : size);
+                }
+            }
         }
         S.hard++;
     }
@@ -107,9 +271,17 @@ DMZ_CODE void asan_slow(uint32_t addr, uint32_t site) {
         }
         uint8_t k = sh[b - S.ram_base];
         if (k) {
-            report(write, b, size, pc, k, 0);
+            report_ex(write, b, size, pc, k, 0, addr, -2);
             return;
         }
+    }
+}
+
+/// store check for stores the runtime emulates (STREX{,B,H}, wiki EMU-3071): same check and
+/// report as an inline check stub at the instruction
+DMZ_CODE void RUNTIME_asan_store(uint32_t addr, uint32_t size, uint32_t pc) {
+    if (S.enabled) {
+        asan_slow(addr, ASAN_SITE(pc, 1, size));
     }
 }
 
@@ -125,46 +297,19 @@ DMZ_CODE static void check_range(uint32_t write, uint32_t addr, uint32_t n, uint
         }
         uint8_t k = sh[b - S.ram_base];
         if (k) {
-            report(write, b, n, pc, k, n);
+            report_ex(write, b, n, pc, k, n, addr, -2);
             return;
         }
     }
+}
+
+
+DMZ_CODE static void report(uint32_t write, uint32_t addr, uint32_t size, uint32_t pc,
+                            uint32_t kind, uint32_t extra) {
+    report_ex(write, addr, size, pc, kind, extra, addr, -2);
 }
 
 // ---- pool allocator ------------------------------------------------------------------------
-
-DMZ_CODE static uint32_t req_get(uint32_t p, uint32_t dflt) {
-    for (uint32_t i = 0; i < S.n_req; i++) {
-        if (S.req[i].ptr == p) {
-            return S.req[i].n < dflt ? S.req[i].n : dflt;
-        }
-    }
-    return dflt;
-}
-
-DMZ_CODE static void req_put(uint32_t p, uint32_t n) {
-    for (uint32_t i = 0; i < S.n_req; i++) {
-        if (S.req[i].ptr == p) {
-            S.req[i].n = n;
-            return;
-        }
-    }
-    if (S.n_req < ASAN_MAX_REQ) {
-        S.req[S.n_req].ptr = p;
-        S.req[S.n_req].n = n;
-        S.n_req++;
-    }
-}
-
-DMZ_CODE static void req_del(uint32_t p) {
-    for (uint32_t i = 0; i < S.n_req; i++) {
-        if (S.req[i].ptr == p) {
-            S.req[i] = S.req[S.n_req - 1];
-            S.n_req--;
-            return;
-        }
-    }
-}
 
 DMZ_CODE static void pool_add(uint32_t pool) {
     for (uint32_t i = 0; i < S.n_pools; i++) {
@@ -210,7 +355,8 @@ DMZ_CODE static void resync(uint32_t pool) {
             shadow_set(p, 8, ASAN_K_HEADER);
             if (list) {
                 uint32_t user = bsz - 8;
-                uint32_t req = req_get(p + 8, user);
+                int li = live_find(p + 8);
+                uint32_t req = li >= 0 && S.blocks[li].req < user ? S.blocks[li].req : user;
                 shadow_set(p + 8, req, 0);
                 shadow_set(p + 8 + req, user - req, ASAN_K_TAIL);
             }
@@ -222,10 +368,12 @@ DMZ_CODE static void resync(uint32_t pool) {
 }
 
 // call hooks (from rewritten windows: r0-r2 = firmware r0-r2, r3 = firmware lr)
-DMZ_CODE void RUNTIME_asan_alloc_entry(uint32_t pool, uint32_t n) {
+DMZ_CODE void RUNTIME_asan_alloc_entry(uint32_t pool, uint32_t n, uint32_t r2, uint32_t lr) {
+    (void)r2;
     S.in_alloc++;
     S.pending_pool = pool;
     S.pending_req = n;
+    S.pending_lr = lr;
 }
 
 DMZ_CODE void RUNTIME_asan_alloc_exit(uint32_t ret) {
@@ -237,15 +385,29 @@ DMZ_CODE void RUNTIME_asan_alloc_exit(uint32_t ret) {
     }
     pool_add(S.pending_pool);
     if (ret) {
-        req_put(ret, S.pending_req);
+        // usable block = the pool block behind its 8-byte header
+        uint32_t end = ret + S.pending_req;
+        if (in_ram(ret - 8) && (ret & 3) == 0) {
+            uint32_t bsz = rd32(ret - 8);
+            if (bsz >= 8 && (uint64_t)ret + bsz - 8 <= (uint64_t)S.ram_base + S.ram_size) {
+                end = ret + bsz - 8;
+            }
+        }
+        track_alloc(ret, end, S.pending_req, S.pending_lr);
     }
     resync(S.pending_pool);
 }
 
-DMZ_CODE void RUNTIME_asan_free_entry(uint32_t pool, uint32_t p) {
+DMZ_CODE void RUNTIME_asan_free_entry(uint32_t pool, uint32_t p, uint32_t r2, uint32_t lr) {
+    (void)r2;
+    int idx = p ? live_find(p) : -1;
+    if (idx >= 0) {
+        S.blocks[idx].free_seq = ++S.n_free;
+        S.blocks[idx].free_lr = lr & ~1u;
+        live_remove(p);
+    }
     S.in_alloc++;
     S.pending_pool = pool;
-    req_del(p);
 }
 
 DMZ_CODE void RUNTIME_asan_free_exit() {
@@ -293,8 +455,10 @@ DMZ_CODE void HAL_asan_reset() {
     }
     S.hard = S.soft = S.n_sites = 0;
     S.first_pc = S.first_addr = S.first_size = S.first_kind = S.first_write = S.first_extra = 0;
-    S.in_alloc = S.pending_pool = S.pending_req = 0;
-    S.n_pools = S.n_req = 0;
+    S.in_alloc = S.pending_pool = S.pending_req = S.pending_lr = 0;
+    S.n_pools = 0;
+    S.n_alloc = S.n_free = S.n_blocks = S.n_live = S.live_overflow = 0;
+    S.first_has_block = S.first_range = S.first_n_segs = 0;
     for (int i = 0; i < 64; i++) {
         S.seen[i] = 0;
     }

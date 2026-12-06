@@ -325,6 +325,41 @@ static const char *asan_kind_name(uint32_t k) {
     }
 }
 
+// region names of the report detail lines (wiki EMU-3074; same names as the SAFIREFUZZ fork)
+static std::string asan_region_name(uint32_t kind, uint32_t seq) {
+    switch (kind) {
+    case 0: return seq ? "block#" + std::to_string(seq) : "ok";
+    case ASAN_K_SOFT: return "soft-redzone";
+    case ASAN_K_REDZONE: return "redzone";
+    case ASAN_K_HEADER: return "pool-header";
+    case ASAN_K_FREE: return "pool-free";
+    case ASAN_K_TAIL: return "past-requested";
+    default: return "?";
+    }
+}
+
+/// `block:` / `freed:` continuation lines for a report at addr (wiki EMU-3074)
+static void asan_print_block(FILE *fp, uint32_t addr, const AsanBlock *b) {
+    const char *rel;
+    uint32_t n;
+    if (addr < b->start) {
+        rel = "before";
+        n = b->start - addr;
+    } else if (addr < b->end) {
+        rel = "inside";
+        n = addr - b->start;
+    } else {
+        rel = "past";
+        n = addr - b->end;
+    }
+    fprintf(fp, "==ASAN==   block: 0x%08x is %u bytes %s the %u-byte block [0x%08x,0x%08x) "
+            "(requested %u) alloc #%u lr=0x%05x\n", addr, n, rel, b->end - b->start, b->start,
+            b->end, b->req, b->seq, CONFIG.reloc_pc(b->lr));
+    if (b->free_seq) {
+        fprintf(fp, "==ASAN==   freed: free #%u lr=0x%05x\n", b->free_seq, CONFIG.reloc_pc(b->free_lr));
+    }
+}
+
 bool BoardFull::asan_report(FILE *fp) {
     if (!CONFIG.asan()->enabled) {
         return false;
@@ -342,6 +377,21 @@ bool BoardFull::asan_report(FILE *fp) {
                     CONFIG.reloc_pc(as->first_pc), asan_kind_name(as->first_kind));
             if (as->first_extra) fprintf(fp, " (mem* n=%u)", as->first_extra);
             fprintf(fp, "\n");
+            if (as->first_has_block) {
+                asan_print_block(fp, as->first_addr, &as->first_block);
+            }
+            if (as->first_range) {
+                fprintf(fp, "==ASAN==   range: [0x%08x,0x%08x) %u bytes, %u poisoned:",
+                        as->first_range_start, as->first_range_start + as->first_range_len,
+                        as->first_range_len, as->first_range_poisoned);
+                for (uint32_t i = 0; i < as->first_n_segs && i < ASAN_MAX_SEGS; i++) {
+                    fprintf(fp, "%s %s %u", i ? "," : "",
+                            asan_region_name(as->first_segs[i].kind, as->first_segs[i].seq).c_str(),
+                            as->first_segs[i].len);
+                }
+                if (as->first_n_segs > ASAN_MAX_SEGS) fprintf(fp, ", ...");
+                fprintf(fp, "\n");
+            }
         }
     }
     for (uint32_t i = 0; i < as->n_sites && i < ASAN_MAX_SITES; i++) {

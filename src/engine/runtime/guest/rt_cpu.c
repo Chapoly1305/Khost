@@ -868,15 +868,23 @@ static void cpu_handle_cps(IncompatibleInsn *insn) {
     }
 }
 
+void RUNTIME_asan_store(uint32_t addr, uint32_t size, uint32_t pc);
+
 /// @brief emulates STREX/STREXB/STREXH on a single-core target: store Rt, then Rd = 0 (success)
 /// @param insn incompatible instruction information (see loader.cpp, wiki EMU-3071)
-static void cpu_handle_strex(IncompatibleInsn *insn) {
+/// @param pc address of the instruction (the store is checked by the redzone sanitizer like an
+///        inline-checked store, wiki EMU-3074)
+static void cpu_handle_strex(IncompatibleInsn *insn, uint32_t pc) {
     uint32_t *R = (uint32_t *)&RUNTIME_firmware_context;
     uint32_t rt = insn->ex_regs & 0xf, rn = (insn->ex_regs >> 4) & 0xf, rd = (insn->ex_regs >> 8) & 0xf;
     if (rd == 13 || rd == 15 || rt == 13 || rt == 15 || rn == 15 || rd == rn || rd == rt) {
         guest_abort();      // UNPREDICTABLE encodings
     }
     uint32_t addr = R[rn] + insn->ex_imm;
+    if (rn != 13) {
+        // like the load-time check stubs: SP-based accesses are not checked (no stack redzones)
+        RUNTIME_asan_store(addr, insn->ex_size, pc);
+    }
     switch (insn->ex_size) {
     case 1: *(volatile uint8_t *)addr = (uint8_t)R[rt]; break;
     case 2: *(volatile uint16_t *)addr = (uint16_t)R[rt]; break;
@@ -917,7 +925,7 @@ void cpu_handle_incompatible_insn(uint32_t pc) {
         return;
     // strex{,b,h} instruction (single-core emulation)
     case ARMv7M_STREX:
-        cpu_handle_strex(insn);
+        cpu_handle_strex(insn, pc);
         return;
     default:
 #if KVM_OPEN_DEBUG
